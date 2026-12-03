@@ -555,12 +555,8 @@ fn reading_a_commit_never_fetches_a_missing_file() {
     assert!(object.is_file(), "the file's stored copy");
     fs::remove_file(&object).unwrap();
 
-    let mut read = 0;
-    let result = asqu::worktree::read_commit(&main, &commit, |_, _| true, |_| {
-        read += 1;
-        Ok(())
-    });
-    assert!(result.is_err(), "the missing file can't be read");
+    let result = asqu::worktree::list_commit(&main, &commit, |_, _| true);
+    assert!(result.is_err(), "the missing file can't be listed with its size");
     assert!(!marker.exists(), "and nothing was run to fetch it");
 }
 
@@ -677,11 +673,11 @@ fn git_that_stops_part_way_through_the_files_is_stopped_too() {
     let (t, home, main) = project();
     run(&main, &home, ASQU, &["save", "-w", "Start"]);
     let wt = worktree(&main, &home, "half");
-    // A git that answers everything except the files' contents.
+    // A git that answers everything except the list of files.
     let real = String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout).unwrap();
     let bin = t.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    fs::write(bin.join("git"), format!("#!/bin/sh\ncase \"$*\" in *cat-file*) exec sleep 60;; esac\nexec {} \"$@\"\n", real.trim())).unwrap();
+    fs::write(bin.join("git"), format!("#!/bin/sh\ncase \"$*\" in *ls-tree*) exec sleep 60;; esac\nexec {} \"$@\"\n", real.trim())).unwrap();
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let started = std::time::Instant::now();
     let o = Command::new(ASQU)

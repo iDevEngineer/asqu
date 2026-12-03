@@ -17,7 +17,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -25,11 +25,8 @@ use std::process::{Command, Stdio};
 const POINTER_MAX_BYTES: u64 = 4096;
 
 fn read_pointer(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > POINTER_MAX_BYTES {
-        return None;
-    }
-    Some(fs::read_to_string(path).ok()?.trim().to_string()).filter(|s| !s.is_empty())
+    let data = crate::platform::read_small_file(path, POINTER_MAX_BYTES)?;
+    Some(String::from_utf8(data).ok()?.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Is this path written in a way that can only mean a place on this computer? Anything
@@ -366,13 +363,6 @@ pub fn base_commit(top: &Path, main: &Path) -> Result<String> {
     one_id(c)
 }
 
-/// One file in a commit.
-pub struct BaseFile {
-    pub path: String,
-    pub exec: bool,
-    pub data: Vec<u8>,
-}
-
 /// A path safe to use as a project file's name: no way out of the folder, and not a name
 /// Asqu's own scan would leave out anyway.
 fn usable_path(path: &str) -> bool {
@@ -389,15 +379,23 @@ fn usable_path(path: &str) -> bool {
         })
 }
 
-/// Reads every ordinary file in `commit` (links and nested projects are left out, as in
-/// Asqu's own scan), handing each to `each`. `want` can turn a file down by name and size
-/// before it is read.
-pub fn read_commit(
-    top: &Path,
-    commit: &str,
-    want: impl Fn(&str, u64) -> bool,
-    mut each: impl FnMut(BaseFile) -> Result<()>,
-) -> Result<()> {
+/// One file listed in a commit: its name, git's id for its contents, its size and
+/// whether it can be run.
+pub struct CommitFile {
+    pub path: String,
+    pub id: String,
+    pub size: u64,
+    pub exec: bool,
+}
+
+/// Lists every ordinary file in `commit` (links and nested projects are left out, as in
+/// Asqu's own scan). `want` can turn a file down by name and size.
+///
+/// Only names and ids come from git, never contents: files inside a project can point
+/// git at another repository's files (an `alternates` file, a link in `.git`), so what
+/// git hands over may come from anywhere. The caller takes each file's contents from
+/// copies already inside the project, and only when they match git's id.
+pub fn list_commit(top: &Path, commit: &str, want: impl Fn(&str, u64) -> bool) -> Result<Vec<CommitFile>> {
     if !is_commit_id(commit) {
         bail!("not a commit");
     }
@@ -421,90 +419,108 @@ pub fn read_commit(
             ("blob", "100755") => true,
             _ => continue, // a link, or another project nested inside
         };
-        // No size: git doesn't have the file's contents (and may not fetch them). A starting
-        // point with files missing would be a wrong one, so there is none.
         let Ok(size) = size.parse::<u64>() else { bail!("git doesn't hold every file of the starting point") };
         if !is_commit_id(id) || !usable_path(path) || !want(path, size) {
             continue;
         }
-        files.push((id.to_string(), size, path.to_string(), exec));
+        files.push(CommitFile { path: path.to_string(), id: id.to_ascii_lowercase(), size, exec });
     }
-    if files.is_empty() {
-        return Ok(());
-    }
+    Ok(files)
+}
 
-    let mut c = git(top);
-    c.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = c.spawn().context("git couldn't be run")?;
-    let mut stdin = child.stdin.take().context("git couldn't be run")?;
-    let ids: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-    // Asked from another thread, so git never waits on us while we wait on it.
-    let asking = std::thread::spawn(move || {
-        for id in ids {
-            if writeln!(stdin, "{id}").is_err() {
-                break;
-            }
+/// Does `data` have git's id `id`, as it is or with Windows line endings made plain
+/// (what git stores when it converts line endings on checkout)?
+pub fn has_git_id(data: &[u8], id: &str) -> bool {
+    if git_blob_id(data, id.len()).as_deref() == Some(id) {
+        return true;
+    }
+    if !data.windows(2).any(|w| w == b"\r\n") {
+        return false;
+    }
+    let mut plain = Vec::with_capacity(data.len());
+    for (i, c) in data.iter().enumerate() {
+        if *c == b'\r' && data.get(i + 1) == Some(&b'\n') {
+            continue;
         }
-    });
-    let mut reader = BufReader::new(child.stdout.take().context("git couldn't be run")?);
-    // Stopped if it goes too long without handing over a file (see `git_answer_time`).
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-    let (handed_over, finished) = (std::sync::Arc::new(AtomicU64::new(0)), std::sync::Arc::new(AtomicBool::new(false)));
-    let stopped = std::sync::Arc::new(AtomicBool::new(false));
-    let watching = {
-        let (child, handed_over, finished, stopped) = (child.clone(), handed_over.clone(), finished.clone(), stopped.clone());
-        std::thread::spawn(move || {
-            let (mut seen, mut since) = (0, std::time::Instant::now());
-            while !finished.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                let now = handed_over.load(Ordering::Relaxed);
-                if now != seen {
-                    (seen, since) = (now, std::time::Instant::now());
-                } else if since.elapsed() > git_answer_time() {
-                    stopped.store(true, Ordering::Relaxed);
-                    if let Ok(mut child) = child.lock() {
-                        let _ = child.kill(); // its answer ends, so the reading below fails
-                    }
-                    return;
-                }
-            }
-        })
+        plain.push(*c);
+    }
+    git_blob_id(&plain, id.len()).as_deref() == Some(id)
+}
+
+/// Git's id for a file's contents: SHA-1 (40 hex digits) or SHA-256 (64) of
+/// "blob <size>\0" and the contents.
+fn git_blob_id(data: &[u8], len: usize) -> Option<String> {
+    let head = format!("blob {}\0", data.len());
+    let digest: Vec<u8> = match len {
+        40 => sha1(&[head.as_bytes(), data].concat()).to_vec(),
+        64 => {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(head.as_bytes());
+            h.update(data);
+            h.finalize().to_vec()
+        }
+        _ => return None,
     };
-    let result = (|| -> Result<()> {
-        for (id, size, path, exec) in files {
-            // "<id> blob <size>\n", the file's bytes, then "\n".
-            let mut header = String::new();
-            reader.read_line(&mut header)?;
-            let mut parts = header.split_whitespace();
-            if parts.next() != Some(id.as_str()) || parts.next() != Some("blob") || parts.next() != Some(size.to_string().as_str()) {
-                bail!("git gave an unexpected answer for {path}");
-            }
-            let mut data = vec![0u8; size as usize];
-            reader.read_exact(&mut data)?;
-            let mut newline = [0u8; 1];
-            reader.read_exact(&mut newline)?;
-            // Git has answered; time spent storing the file isn't git's.
-            handed_over.fetch_add(1, Ordering::Relaxed);
-            each(BaseFile { path, exec, data })?;
-            handed_over.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
-    })();
-    drop(reader);
-    finished.store(true, Ordering::Relaxed);
-    let _ = watching.join();
-    if let Ok(mut child) = child.lock() {
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// SHA-1, only to compare with git's own ids (never to protect anything: the bytes
+/// compared always come from inside the project).
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
     }
-    let _ = asking.join();
-    if result.is_err() && stopped.load(Ordering::Relaxed) {
-        bail!("git took too long to answer");
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
     }
-    result
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod git_id_tests {
+    #[test]
+    fn matches_git() {
+        // `printf 'hello\n' | git hash-object --stdin`
+        assert!(super::has_git_id(b"hello\n", "ce013625030ba8dba906f756967f9e9ca394464a"));
+        assert!(super::has_git_id(b"hello\r\n", "ce013625030ba8dba906f756967f9e9ca394464a"));
+        // The empty file.
+        assert!(super::has_git_id(b"", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"));
+        assert!(!super::has_git_id(b"hello", "ce013625030ba8dba906f756967f9e9ca394464a"));
+    }
 }
 
 /// `data` with every line ending written the Windows way, when `like` (the same file as

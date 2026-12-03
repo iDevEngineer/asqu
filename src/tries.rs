@@ -347,10 +347,17 @@ impl Store {
     }
 
     /// Links a confirmed git worktree as a Try of this project, starting from `commit`
-    /// (see `worktree::base_commit`). Nothing in the worktree is changed.
-    pub(crate) fn link_worktree(&mut self, top: &Path, commit: &str) -> Result<String> {
+    /// (see `worktree::base_commit`). Nothing in the worktree is changed. `None` when the
+    /// starting point can't be confirmed from files inside the project (the worktree then
+    /// stays a project of its own; nothing is created).
+    ///
+    /// Git only says which files the starting point has and their ids. Each file's
+    /// contents come from a copy inside the project (the worktree's file read through its
+    /// opened folder, or the main project's saved versions), used only when it matches
+    /// git's id: what git itself hands over could come from another repository.
+    pub(crate) fn link_worktree(&mut self, top: &Path, commit: &str) -> Result<Option<String>> {
         if let Some(name) = self.worktree_try(top)? {
-            return Ok(name);
+            return Ok(Some(name));
         }
         // A project used for the first time through a worktree: start its history now.
         if self.head_seq()?.is_none() {
@@ -358,46 +365,80 @@ impl Store {
         }
         let cfg = config::load(self.root())?;
         let head = self.head_manifest()?;
+        let listed = crate::worktree::list_commit(top, commit, |rel, size| !cfg.too_big(rel, size) || head.contains_key(rel))?;
+        let folder = self.open_top(top)?;
+        // Earlier saved versions of the main project, newest first (read only if needed).
+        let head_seq = self.head_seq()?.unwrap_or(0);
+        let mut older: Vec<Manifest> = Vec::new();
+        const LOOK_BACK: i64 = 200;
+
         // The starting point's files, stored in batches so other saves never wait long.
         let mut base = Manifest::new();
-        let mut batch: Vec<crate::worktree::BaseFile> = Vec::new();
+        let mut batch: Vec<(String, bool, Vec<u8>)> = Vec::new();
         let mut batch_bytes = 0usize;
         const BATCH_BYTES: usize = 32 * 1024 * 1024;
-        let store_batch = |store: &Store, batch: &mut Vec<crate::worktree::BaseFile>, base: &mut Manifest| -> Result<()> {
+        let store_batch = |store: &Store, batch: &mut Vec<(String, bool, Vec<u8>)>, base: &mut Manifest| -> Result<()> {
             let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
-            for f in batch.drain(..) {
-                let h = store.put_blob_near(&tx, &f.data, head.get(&f.path).map(|r| &r.hash))?;
+            for (path, exec, data) in batch.drain(..) {
+                let h = store.put_blob_near(&tx, &data, head.get(&path).map(|r| &r.hash))?;
                 // Windows keeps no "can be run" mark, so nothing there ever has one.
-                base.insert(f.path, FileRef { hash: h, exec: f.exec && cfg!(unix) });
+                base.insert(path, FileRef { hash: h, exec: exec && cfg!(unix) });
             }
             tx.commit()?;
             Ok(())
         };
-        crate::worktree::read_commit(
-            top,
-            commit,
-            |rel, size| !cfg.too_big(rel, size) || head.contains_key(rel),
-            |mut f| {
-                // Git may store one kind of line ending and write the other into folders
-                // (its usual setting on Windows). The starting point is kept the way the
-                // main project has the file, and the Try's files are read the same way
-                // (see `snapshot_try`), so only real changes ever show on either side.
-                if let Some(main) = head.get(&f.path).and_then(|r| self.get_blob(&r.hash).ok()) {
-                    if crate::worktree::same_but_line_endings(&main, &f.data) {
-                        f.data = main;
-                    } else if let Some(converted) = crate::worktree::in_line_endings_of(&f.data, &main) {
-                        f.data = converted;
+        for f in listed {
+            let matches = |d: &[u8]| d.len() as u64 <= f.size.saturating_mul(2) + 2 && crate::worktree::has_git_id(d, &f.id);
+            let main_copy = head.get(&f.path).and_then(|r| self.get_blob(&r.hash).ok());
+            let mut found: Option<Vec<u8>> = main_copy.clone().filter(|d| matches(d));
+            if found.is_none() {
+                found = match folder.read(&f.path) {
+                    Ok(Some((d, _))) => Some(d).filter(|d| matches(d)),
+                    Ok(None) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) if crate::store::is_escape(&e) => {
+                        return Err(e).context("reading the worktree"); // led outside it
+                    }
+                    Err(_) => None,
+                };
+            }
+            if found.is_none() {
+                if older.is_empty() {
+                    for seq in (head_seq.saturating_sub(LOOK_BACK).max(1)..head_seq).rev() {
+                        if let Ok(m) = self.manifest_at(seq) {
+                            older.push(m);
+                        }
                     }
                 }
-                batch_bytes += f.data.len();
-                batch.push(f);
-                if batch_bytes > BATCH_BYTES {
-                    batch_bytes = 0;
-                    store_batch(self, &mut batch, &mut base)?;
+                let mut seen = std::collections::HashSet::new();
+                found = older
+                    .iter()
+                    .filter_map(|m| m.get(&f.path))
+                    .filter(|r| seen.insert(r.hash))
+                    .filter_map(|r| self.get_blob(&r.hash).ok())
+                    .find(|d| matches(d));
+            }
+            let Some(mut data) = found else {
+                // Nothing inside the project is that file: the starting point can't be
+                // confirmed, so the worktree isn't linked.
+                return Ok(None);
+            };
+            // Kept the way the main project has the file (line endings), as the Try's own
+            // files are read (see `snapshot_try`), so only real changes ever show.
+            if let Some(main) = main_copy {
+                if crate::worktree::same_but_line_endings(&main, &data) {
+                    data = main;
+                } else if let Some(converted) = crate::worktree::in_line_endings_of(&data, &main) {
+                    data = converted;
                 }
-                Ok(())
-            },
-        )?;
+            }
+            batch_bytes += data.len();
+            batch.push((f.path, f.exec, data));
+            if batch_bytes > BATCH_BYTES {
+                batch_bytes = 0;
+                store_batch(self, &mut batch, &mut base)?;
+            }
+        }
         store_batch(self, &mut batch, &mut base)?;
 
         let id = crate::worktree::identity(top).context("this folder is no longer a Git worktree of the project")?;
@@ -407,7 +448,7 @@ impl Store {
             tx.query_row("SELECT name FROM tries WHERE wt_id = ?1", [&id], |r| r.get(0)).optional()?;
         if let Some(name) = linked {
             tx.commit()?;
-            return Ok(name);
+            return Ok(Some(name));
         }
         let wanted = crate::worktree::try_name_for(top);
         let mut name = wanted.clone();
@@ -425,7 +466,7 @@ impl Store {
             params![name, base_seq, chrono::Utc::now().timestamp(), &mh[..], top.to_string_lossy(), id],
         )?;
         tx.commit()?;
-        Ok(name)
+        Ok(Some(name))
     }
 
     /// The person's current request, said inside a Try's folder: the Try's next saves are
@@ -480,19 +521,24 @@ impl Store {
     fn snapshot_try(&self, conn: &rusqlite::Connection, row: &Row, dir: &Path, store: bool) -> Result<Manifest> {
         // A file that can't be read just now stays as this Try last had it.
         let last_saved = self.manifest_from_hash(&row.manifest)?;
-        let mut now = self.snapshot_dir(conn, dir, store, Some(&last_saved))?;
+        // One opened folder for the whole save: nothing read can come from elsewhere.
+        let top = self.open_top(dir)?;
+        let mut now = self.snapshot_top(conn, &top, dir, store, Some(&last_saved))?;
         if row.path.is_none() {
             return Ok(now);
         }
         let base = self.base_of(row)?;
         for (path, file) in now.iter_mut() {
             let Some(start) = base.get(path).filter(|start| start.hash != file.hash) else { continue };
-            // Still an ordinary file (never a link put there since the scan).
-            let here = dir.join(path);
-            if !fs::symlink_metadata(&here).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let (Ok(was), Ok(cur)) = (self.get_blob(&start.hash), fs::read(&here)) else { continue };
+            // Still an ordinary file, read through the opened folder. A path that leads
+            // out of it stops the save, as everywhere else.
+            let cur = match top.read(path) {
+                Ok(Some((cur, _))) => cur,
+                Ok(None) => continue,
+                Err(e) if crate::store::is_escape(&e) => return Err(e.into()), // already says it led outside
+                Err(_) => continue,
+            };
+            let Ok(was) = self.get_blob(&start.hash) else { continue };
             // The same text whatever the line endings (also where one of them mixes the two).
             if crate::worktree::same_but_line_endings(&cur, &was) {
                 file.hash = start.hash;

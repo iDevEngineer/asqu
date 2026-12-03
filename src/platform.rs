@@ -177,6 +177,32 @@ pub fn ai_tool_running() -> Option<&'static str> {
     SIGNS.iter().find(|(var, _)| std::env::var_os(var).is_some_and(|v| !v.is_empty())).map(|(_, name)| *name)
 }
 
+/// A small file read by its path, at most `max` bytes: `None` if it isn't an ordinary
+/// file (a link, a pipe or a device is never followed or waited on) or is bigger.
+pub fn read_small_file(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    // Windows has no "don't follow" flag here: a link there is refused by looking first.
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= max).then_some(data)
+}
+
 /// A path as other programs expect it. Windows' long form (`\\?\C:\...`) is exact, but
 /// the command prompt and many tools can't use it, so it's shortened to `C:\...` when
 /// handing a path to a project's own commands. Other paths are left as they are.
