@@ -1738,7 +1738,13 @@ fn free_try_name(store: &Store, number: i64) -> Result<String> {
     let first = format!("hub-{number}");
     (1..1000)
         .map(|i| if i == 1 { first.clone() } else { format!("{first}-{i}") })
-        .find(|n| store.try_row(n).is_err())
+        .find(|n| {
+            // Try names are one whatever their capitals (an existing "Hub-12" takes "hub-12").
+            store
+                .conn
+                .query_row("SELECT 1 FROM tries WHERE name = ?1 COLLATE NOCASE", [n], |_| Ok(()))
+                .is_err()
+        })
         .context("too many Tries from the Hub; toss some old ones")
 }
 

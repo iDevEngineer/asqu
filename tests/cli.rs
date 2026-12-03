@@ -486,6 +486,59 @@ fn an_unreadable_settings_file_stops_the_command_rather_than_dropping_the_rules(
     assert!(!ok && out.contains("couldn't read asqu.toml"), "{out}");
 }
 
+/// Ignore rules this person can't read stop the save: they are never treated as "no
+/// rules", which would save `.env` and the like.
+#[cfg(unix)]
+#[test]
+fn ignore_rules_that_cant_be_read_stop_the_save() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.js"), "v1").unwrap();
+    fs::write(root.join(".gitignore"), ".env\n").unwrap();
+    fs::write(root.join(".env"), "SECRET=1").unwrap();
+    let (ok, out) = asqu(root, &["save", "-w", "Start"]);
+    assert!(ok && out.contains("2 added"), "{out}");
+
+    fs::set_permissions(root.join(".gitignore"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(root.join(".gitignore")).is_ok() {
+        fs::set_permissions(root.join(".gitignore"), fs::Permissions::from_mode(0o644)).unwrap();
+        return; // running as an administrator, who can read anything
+    }
+    fs::write(root.join("app.js"), "v2").unwrap();
+    let (ok, out) = asqu(root, &["save", "-w", "Edit"]);
+    fs::set_permissions(root.join(".gitignore"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!ok && out.contains("couldn't read the ignore rules in .gitignore"), "{out}");
+    let (_, out) = asqu(root, &["show", "1"]);
+    assert!(!out.contains(".env"), "{out}");
+    let (ok, out) = asqu(root, &["save", "-w", "Edit"]);
+    assert!(ok && out.contains("0 added, 1 changed"), "{out}");
+}
+
+/// The same for git's own exclude list, on the very first save.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_git_exclude_list_stops_the_first_save() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    let exclude = root.join(".git/info/exclude");
+    fs::write(&exclude, ".env\n").unwrap();
+    fs::write(root.join("app.js"), "v1").unwrap();
+    fs::write(root.join(".env"), "SECRET=1").unwrap();
+    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&exclude).is_ok() {
+        fs::set_permissions(&exclude, fs::Permissions::from_mode(0o644)).unwrap();
+        return; // running as an administrator, who can read anything
+    }
+    let (ok, out) = asqu(root, &["save", "-w", "Start"]);
+    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!ok && out.contains("couldn't read the ignore rules in .git/info/exclude"), "{out}");
+    let (ok, out) = asqu(root, &["save", "-w", "Start"]);
+    assert!(ok && out.contains("1 added"), "{out}");
+}
+
 #[test]
 fn a_project_is_scanned_whatever_its_own_folder_is_called() {
     // Names Asqu leaves out inside a project (downloaded packages, a folder below one

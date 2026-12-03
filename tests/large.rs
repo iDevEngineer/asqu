@@ -101,4 +101,7 @@ fn a_file_first_saved_in_a_try_is_kept_however_big_it_gets() {
     let (ok, out, err) = asqu(&p, &home, &["try", "keep", "data"]);
     assert!(ok, "{out}{err}");
     assert_eq!(fs::read(p.join("rows.csv")).unwrap(), vec![b'z'; 2 * MB]);
+    // And it is in the history: the keep's entry records it.
+    assert!(asqu(&p, &home, &["show", "2"]).1.contains("rows.csv"), "the kept big file is recorded");
+    assert!(asqu(&p, &home, &["save"]).1.contains("Nothing changed"));
 }

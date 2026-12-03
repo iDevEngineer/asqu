@@ -123,6 +123,24 @@ fn unreadable_folder(root: &Path, e: &ignore::Error) -> Option<String> {
     }
 }
 
+/// Stops with a plain message when the ignore-rule file at `path` is there but can't be
+/// read. Not there, or in a folder this person can't look inside (whose files aren't read
+/// either), is fine.
+fn rules_readable(root: &Path, path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    if let Err(e) = std::fs::File::open(path) {
+        let shown = relative(root, path).unwrap_or_else(|| path.display().to_string());
+        anyhow::bail!(
+            "couldn't read the ignore rules in {} ({e}), so Asqu can't tell which files are private. \
+             Nothing was saved. Make that file readable again (or remove it) and try again",
+            crate::describe::printable(&shown)
+        );
+    }
+    Ok(())
+}
+
 /// Like `walk`, but a folder this person may not look inside doesn't stop the scan: it is
 /// left out and returned in the second list, for the caller to keep as it was last saved.
 pub fn walk_noting_unreadable(root: &Path) -> Result<(Vec<(String, PathBuf)>, Vec<String>)> {
@@ -146,11 +164,29 @@ pub fn walk_noting_unreadable(root: &Path) -> Result<(Vec<(String, PathBuf)>, Ve
         .then(|| parts[..n - 3].iter().collect());
     // Files held back from the Hub are left out of the project's saves (not a Try's).
     let held = if try_of.is_some() { Default::default() } else { held_back(root) };
-    if let Some(project) = try_of {
+    if let Some(project) = &try_of {
         builder.parents(false);
         for f in RULE_FILES {
             if project.join(f).is_file() {
                 let _ = builder.add_ignore(project.join(f));
+            }
+        }
+    }
+    // The library reading the rules quietly skips a rule file it can't open, and then
+    // `.env` and the like would be saved as ordinary files. So every rule file is checked
+    // here first: rules this person can't read stop the scan.
+    match &try_of {
+        Some(project) => {
+            for f in RULE_FILES {
+                rules_readable(root, &project.join(f))?;
+            }
+        }
+        None => {
+            rules_readable(root, &root.join(".git").join("info").join("exclude"))?;
+            for folder in root.ancestors().skip(1) {
+                for f in RULE_FILES {
+                    rules_readable(root, &folder.join(f))?;
+                }
             }
         }
     }
@@ -172,6 +208,12 @@ pub fn walk_noting_unreadable(root: &Path) -> Result<(Vec<(String, PathBuf)>, Ve
                 None => return Err(e.into()),
             },
         };
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            for f in RULE_FILES {
+                rules_readable(root, &entry.path().join(f))?;
+            }
+            continue;
+        }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }

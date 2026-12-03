@@ -652,7 +652,7 @@ pub fn back_up(store: &Store, place: &Place) -> Result<i64> {
     let (seq, head) = match latest_in(&snapshot) {
         Ok(found) => found,
         Err(e) => {
-            let _ = fs::remove_file(&snapshot);
+            remove_snapshot(&snapshot);
             return Err(e);
         }
     };
@@ -717,8 +717,19 @@ pub fn back_up(store: &Store, place: &Place) -> Result<i64> {
         }
         Ok(())
     })();
-    let _ = fs::remove_file(&snapshot);
+    remove_snapshot(&snapshot);
     result.map(|_| seq)
+}
+
+/// Removes the temporary copy of the history, with the side files SQLite makes beside it
+/// when it is opened (`-wal`, `-shm`), so backups leave nothing behind in `.asqu`.
+fn remove_snapshot(snapshot: &Path) {
+    let _ = fs::remove_file(snapshot);
+    for side in ["-wal", "-shm", "-journal"] {
+        let mut p = snapshot.as_os_str().to_owned();
+        p.push(side);
+        let _ = fs::remove_file(PathBuf::from(p));
+    }
 }
 
 /// The latest Timeline entry in a copy of the history: its number and fingerprint (0 and

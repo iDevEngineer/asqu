@@ -411,6 +411,39 @@ fn edits_made_in_the_main_project_while_the_check_runs_are_never_written_over() 
     assert!(store.verify().unwrap().is_empty());
 }
 
+/// After a keep stopped because the main project changed during the check, the Try's
+/// folder holds only the Try's own work again: keeping again never brings back what the
+/// main project removed meanwhile.
+#[test]
+fn keeping_again_after_the_main_project_changed_keeps_only_the_tries_own_work() {
+    let (dir, mut store) = setup();
+    let check = if cfg!(windows) {
+        "if exist ..\\..\\..\\notes.md del ..\\..\\..\\notes.md"
+    } else {
+        "rm -f ../../../notes.md"
+    };
+    fs::write(dir.path().join("asqu.toml"), format!("check = {check:?}\n")).unwrap();
+    store.save(&Why::default()).unwrap();
+
+    let t = store.start_try("t", "", "t").unwrap();
+    fs::write(t.join("app.js"), "line1\nTRY\nline3\n").unwrap();
+    // The main project gains a file after the Try started; the check removes it there.
+    fs::write(dir.path().join("notes.md"), "main's notes\n").unwrap();
+    store.save(&Why::default()).unwrap();
+    let allow = KeepOptions { trust_check: true, ..Default::default() };
+    let err = store.keep_try("t", allow, "t").unwrap_err().to_string();
+    assert!(err.contains("changed while the check was running"), "{err}");
+    assert!(!dir.path().join("notes.md").exists());
+    assert!(!t.join("notes.md").exists(), "the Try's folder holds its own files again");
+
+    match store.keep_try("t", KeepOptions::default(), "t").unwrap() {
+        KeepOutcome::Kept { changes, .. } => assert!(!changes.added.contains(&"notes.md".to_string()), "{changes:?}"),
+        other => panic!("expected kept, got {other:?}"),
+    }
+    assert!(!dir.path().join("notes.md").exists(), "the main project's removal stands");
+    assert_eq!(read(&dir.path().join("app.js")), "line1\nTRY\nline3\n");
+}
+
 #[test]
 fn a_long_new_file_is_not_a_small_change() {
     let (_dir, mut store) = setup();

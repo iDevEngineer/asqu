@@ -140,6 +140,9 @@ pub struct Store {
     told_locked: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Files held back from the Hub by writes in this run (see `apply`), not yet said.
     newly_held: std::cell::RefCell<Vec<String>>,
+    /// Files the next save records whatever their size: a keep sets these to the files it
+    /// brings in, so a big file a Try already recorded is never left out of the project.
+    pub(crate) keep_any_size: std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 
 impl Store {
@@ -303,7 +306,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
-        let store = Store { root, conn, identity: None, skipped_large: Default::default(), told_locked: Default::default(), newly_held: Default::default() };
+        let store = Store { root, conn, identity: None, skipped_large: Default::default(), told_locked: Default::default(), newly_held: Default::default(), keep_any_size: Default::default() };
         store.migrate()?;
         Ok(store)
     }
@@ -877,7 +880,10 @@ impl Store {
                 Err(e) => return Err(e.into()),
             };
             // Huge files (videos and the like) don't belong in the history.
-            if cfg.too_big(&rel, meta.len()) && !head.contains_key(&rel) && !last_saved.is_some_and(|m| m.contains_key(&rel)) {
+            let known = head.contains_key(&rel)
+                || last_saved.is_some_and(|m| m.contains_key(&rel))
+                || (use_cache && self.keep_any_size.borrow().contains(&rel));
+            if cfg.too_big(&rel, meta.len()) && !known {
                 skipped.push(rel);
                 continue;
             }

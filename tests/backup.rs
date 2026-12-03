@@ -98,6 +98,11 @@ fn a_backup_stopped_part_way_leaves_the_earlier_backup_whole() {
     fs::write(p.join("big2.bin"), vec![9u8; 1_500_000]).unwrap();
     ok(asqu(&p, &home, &["save", "-w", "Second big file"]));
     fs::set_permissions(backup.join("large"), fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(backup.join("large").join("probe"), "x").is_ok() {
+        let _ = fs::remove_file(backup.join("large").join("probe"));
+        fs::set_permissions(backup.join("large"), fs::Permissions::from_mode(0o755)).unwrap();
+        return; // running as an administrator, who can write anywhere
+    }
     let out = asqu(&p, &home, &["backup"]);
     fs::set_permissions(backup.join("large"), fs::Permissions::from_mode(0o755)).unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -109,6 +114,13 @@ fn a_backup_stopped_part_way_leaves_the_earlier_backup_whole() {
     let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(backup.join("info.json")).unwrap()).unwrap();
     assert_eq!(info["seq"], 2);
     assert_eq!(fs::read_dir(backup.join("large")).unwrap().count(), 2);
+    // Backups leave no temporary copies (or SQLite's side files) behind in `.asqu`.
+    let left: Vec<String> = fs::read_dir(p.join(".asqu"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".asqu-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

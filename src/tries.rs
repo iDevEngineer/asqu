@@ -905,6 +905,7 @@ impl Store {
         // What Asqu knows the Try's folder holds: its saved files, or the combined result
         // once that has been written there for the check.
         let mut in_folder = &theirs;
+        let mut wrote_combined = false;
         if let (Some(cmd), false) = (&check_cmd, opts.skip_check) {
             if !crate::trust::check_is_trusted(self.root(), cmd) {
                 if cmd.chars().any(describe::is_hidden) {
@@ -928,6 +929,7 @@ impl Store {
             if folder_there {
                 self.apply(&dir, &Store::diff(&theirs, &merged), &merged)?;
                 in_folder = &merged;
+                wrote_combined = true;
             }
             let (result, files) = if cfg.clean || !folder_there {
                 let (result, files) = self.run_check_clean(&merged, cmd)?;
@@ -949,6 +951,13 @@ impl Store {
         if check.is_some() {
             self.save(&first)?;
             if self.current_manifest()? != ours {
+                // The Try's folder holds the combined result it was checked on. Put its own
+                // files back, or keeping again would count the main project's files as the
+                // Try's work and write over what the main project did meanwhile.
+                if wrote_combined {
+                    let dir = self.try_dir(name);
+                    self.apply(&dir, &Store::diff(&merged, &theirs), &theirs)?;
+                }
                 bail!(
                     "the main project changed while the check was running, so nothing was kept. \
                      Those changes are saved. Run the keep again to combine the Try with them"
@@ -958,12 +967,17 @@ impl Store {
         let root = self.root().to_path_buf();
         self.apply(&root, &changes, &merged)?;
         let request = if row.request.trim().is_empty() { format!("Kept try \"{name}\"") } else { row.request.clone() };
+        // Every file the keep brings in is recorded, however big: a file the Try saved
+        // while it was small is already in its history.
+        *self.keep_any_size.borrow_mut() = merged.keys().cloned().collect();
         let saved = self.save(&Why {
             request,
             actor: actor.into(),
             session: Some(format!("try:{name}")),
             ..Default::default()
-        })?;
+        });
+        self.keep_any_size.borrow_mut().clear();
+        let saved = saved?;
         let seq = saved.map(|r| r.seq);
         self.mark_kept(name, seq, in_folder)?;
         // The check passed on exactly these files: sign a receipt saying so.
