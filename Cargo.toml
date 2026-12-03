@@ -2,6 +2,7 @@
 name = "asqu"
 version = "0.2.1"
 edition = "2021"
+default-run = "asqu"
 description = "Version control that nobody has to manage."
 license = "FSL-1.1-ALv2"
 publish = false
@@ -12,6 +13,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "asqu"
 path = "src/main.rs"
+
+# Windows only (built everywhere, shipped for Windows): starts the background helper at
+# login without opening a window.
+[[bin]]
+name = "asqu-helper"
+path = "src/bin/asqu-helper.rs"
 
 [dependencies]
 anyhow = "1"

@@ -814,6 +814,37 @@ pub fn back_up_all(store: &Store) -> Vec<(Place, Result<i64>)> {
         .collect()
 }
 
+/// How the copies elsewhere stand, for the recording check: the worst of every linked
+/// place (a backup place or the Hub).
+pub enum Last {
+    NoPlace,
+    Failed(String),
+    NotYet,
+    Ok,
+}
+
+pub fn last_result(root: &Path) -> Last {
+    let state = read_state(root);
+    let mut outcomes: Vec<(Option<String>, bool)> = places(root)
+        .iter()
+        .map(|p| {
+            let s = &state[p.label()];
+            (s["error"].as_str().map(str::to_string), s["ok"].as_i64().is_some())
+        })
+        .collect();
+    outcomes.extend(crate::hub::sent_state(root));
+    if outcomes.is_empty() {
+        return Last::NoPlace;
+    }
+    if let Some(e) = outcomes.iter().find_map(|(e, _)| e.clone()) {
+        return Last::Failed(e);
+    }
+    if outcomes.iter().any(|(_, sent)| !sent) {
+        return Last::NotYet;
+    }
+    Last::Ok
+}
+
 /// One line per linked place, for `asqu status`: "Backed up 2 minutes ago to …".
 pub fn status_lines(root: &Path) -> Vec<String> {
     let state = read_state(root);

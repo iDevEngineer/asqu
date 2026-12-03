@@ -73,5 +73,5 @@ esac
 say ""
 say "Next steps:"
 say "  1. Go to a project folder:   cd ~/path/to/your-project"
-say "  2. Optional, if you use AI:  asqu setup    (so any AI records your requests)"
+say "  2. In each project:          asqu setup    (saves it by itself, and records your AI tools' requests)"
 say "  3. See your history:         asqu open     (opens in your browser; saves changes while it runs)"

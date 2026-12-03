@@ -45,8 +45,15 @@ fn run_inner<C: FnMut() -> Result<()>>(
     let (tx, rx) = mpsc::channel();
     let mut debouncer = new_debouncer(settle, tx)?;
     debouncer.watcher().watch(root, RecursiveMode::Recursive)?;
+    // So `asqu status` (and AI tools) can tell that something is saving here right now.
+    crate::recording::touch_marker(root);
+    let mut last_touch = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        if last_touch.elapsed() >= crate::recording::REFRESH {
+            crate::recording::touch_marker(root);
+            last_touch = Instant::now();
+        }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(events)) if events.iter().any(|e| !is_internal(root, &e.path)) => {
                 if let Err(e) = on_change() {
@@ -66,6 +73,7 @@ fn run_inner<C: FnMut() -> Result<()>>(
             }
         }
     }
+    crate::recording::clear_marker(root);
     Ok(())
 }
 

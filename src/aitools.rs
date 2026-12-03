@@ -27,7 +27,7 @@ enum Format {
 pub struct AiTool {
     pub id: &'static str,
     pub name: &'static str,
-    file: &'static str,
+    pub file: &'static str,
     format: Format,
     /// (the tool's event name, which tools it applies to if it asks, Asqu's kind)
     events: &'static [(&'static str, Option<&'static str>, &'static str)],
@@ -361,8 +361,9 @@ pub fn plan(root: &Path, tool: &'static AiTool) -> Result<Plan> {
 pub fn apply(root: &Path, tool: &'static AiTool) -> Result<PathBuf> {
     let file = safe_path(root, &tool.path(root))?;
     let wanted = tool.change(read(&file)?, true)?;
-    fs::create_dir_all(file.parent().context("bad settings path")?)?;
-    fs::write(&file, serde_json::to_string_pretty(&wanted)? + "\n")?;
+    let dir = file.parent().context("bad settings path")?;
+    fs::create_dir_all(dir).with_context(|| format!("couldn't make {}", dir.display()))?;
+    fs::write(&file, serde_json::to_string_pretty(&wanted)? + "\n").with_context(|| format!("couldn't write {}", file.display()))?;
     Ok(file)
 }
 

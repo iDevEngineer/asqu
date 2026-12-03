@@ -679,10 +679,12 @@ impl Store {
                 }
             }
         }
+        // Take the write lock before reading the Try's last saved state, so two saves at
+        // once (an AI tool's hook and `asqu save`, say) never both record the same edit.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let row = self.open_try(name)?;
         let dir = self.try_dir(name);
         let ts = chrono::Utc::now().timestamp();
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let old = self.manifest_from_hash(&row.manifest)?;
         let new = self.snapshot_try(&tx, &row, &dir, true)?;
         let changes = Store::diff(&old, &new);

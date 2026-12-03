@@ -36,7 +36,8 @@ irm https://asqu.dev/install.ps1 | iex
 Then, in a project folder:
 
 ```sh
-asqu watch      # save automatically whenever files change
+asqu setup      # switch on everything that records this project (asks first)
+asqu status     # what changed, and whether Asqu is saving it by itself
 asqu log        # see the Timeline
 asqu undo       # go back one change (can itself be undone)
 asqu open       # the Asqu view in your browser
@@ -49,10 +50,16 @@ Run `asqu --help` for everything else, or `sh demo.sh` for a 5-minute guided tou
 - **Saves by itself.** Every change goes on a Timeline, labelled with the request that caused it.
 - **Undo in plain words.** `asqu back "2 hours ago"`, `asqu back "#3"`, `asqu undo 2`.
 - **Tries.** Separate attempts (by you or several AIs at once) that you keep or toss. Asqu compares them and suggests a winner; you choose.
-- **Works with any AI tool.** `asqu setup` adds a note to AGENTS.md; `asqu tools` gives any model Asqu's actions as tool definitions; `asqu serve` gives a local web API.
+- **Says whether it's recording.** The first save, `asqu status` and `asqu brief` say plainly whether Asqu is saving the project by itself, and name the one command that switches on anything that's off.
+- **One-step setup.** `asqu setup` (run by you, in a terminal) adds a note to AGENTS.md, switches on hooks in the AI tools it finds (or the ones you name with `--ai`), and adds the project to a background helper that saves other changes from login. One helper serves every project you set up; skip it with `--no-background` and keep `asqu watch` running instead if you prefer. For now the helper saves each project's own folder, not its Git worktrees (those are saved by the AI tools' hooks or `asqu save`), and its saves are backed up the next time you run any Asqu command there.
+  - **Mac:** a LaunchAgent. macOS shows a notice that a background item was added, and lists it in System Settings > General > Login Items & Extensions, where you can switch it off. If a project is in Desktop, Documents or iCloud Drive, the Mac may ask you to allow it (System Settings > Privacy & Security > Files and Folders).
+  - **Linux:** a systemd user service (`asqu-watch.service`). Without systemd user services (some containers, WSL), keep `asqu watch` running instead.
+  - **Windows:** a shortcut in your Startup folder (no admin rights), listed in Settings > Apps > Startup.
+  - **Stopping it:** `asqu setup --remove` in a project takes that project off (and its notes and hooks out); the helper goes away with the last project. Switching it off in the system's settings pauses it for every project, and `asqu status` says so.
+- **Works with any AI tool.** `asqu tools` gives any model Asqu's actions as tool definitions; `asqu serve` gives a local web API.
 - **Signed checks.** `asqu check` runs your tests and signs a receipt for the exact files that passed; `asqu release` only releases those files.
 - **Your work stays yours.** History lives on your computer and in backup places you choose (a folder, iCloud Drive, Dropbox, a disk, or S3-style storage). Your work is never sent to us.
-- **Starts and leaves cleanly.** There is no set-up step: a history starts in a project's folder the first time something is saved there (looking, as with `asqu status`, never starts one, and your home folder is never treated as a project). `asqu remove` takes Asqu out of a folder again: the history is moved aside, not deleted, your files are untouched, and only you can do it, never an AI.
+- **Starts and leaves cleanly.** Nothing has to be set up first: a history starts in a project's folder the first time something is saved there (looking, as with `asqu status`, never starts one, and your home folder is never treated as a project). `asqu remove` takes Asqu out of a folder again: the history is moved aside, not deleted, the background helper stops saving it, your files are untouched, and only you can do it, never an AI.
 - **AsquHub (optional).** `asqu link hub` shares a project on [AsquHub](https://asquhub.com), the hosted home for people and AI agents working together. `asqu brief` shows the project's goal, next step and recent notes; `asqu note "…"` adds one.
 
 ## Already using Git?

@@ -2332,6 +2332,14 @@ pub fn failed_last(root: &Path) -> bool {
     link(root).is_some() && read_state(root)["error"].is_string()
 }
 
+/// For the recording check: if linked, whether sending stopped (and why) and whether
+/// anything was sent yet.
+pub(crate) fn sent_state(root: &Path) -> Option<(Option<String>, bool)> {
+    link(root)?;
+    let s = read_state(root);
+    Some((s["error"].as_str().filter(|e| *e != JOINING).map(str::to_string), s["ok"].as_i64().is_some()))
+}
+
 /// One line for `asqu status`: where the project is shared and how the last send went.
 pub fn status_line(root: &Path) -> Option<String> {
     let link = link(root)?;

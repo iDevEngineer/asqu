@@ -102,6 +102,8 @@ fn setup_on_the_command_line() {
             .args(args)
             .current_dir(dir.path())
             .env("ASQU_HOME", home.path())
+            .env("ASQU_NO_SERVICE", "1")
+            .env("ASQU_TEST_NOT_AI", "1")
             .output()
             .unwrap();
         (
@@ -128,7 +130,7 @@ fn setup_on_the_command_line() {
         .contains("asqu intent"));
     let (ok, out) = run(&["setup", "--yes", "--ai", "not-a-tool"]);
     assert!(!ok && out.contains("unknown AI tool"), "{out}");
-    let (ok, _) = run(&["setup", "--remove"]);
+    let (ok, _) = run(&["setup", "--remove", "--yes"]);
     assert!(
         ok && !dir.path().join(".cursor/hooks.json").exists()
             && !dir.path().join(".codex/hooks.json").exists()

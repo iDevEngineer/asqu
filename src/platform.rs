@@ -153,6 +153,30 @@ pub fn person_confirms(question: &str) -> anyhow::Result<bool> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+/// The AI tool running Asqu, by the sign each one leaves in its programs' surroundings, when
+/// no person is at a terminal. Used to refuse what only the person may do (setting Asqu up
+/// or taking it out), even when the AI passes `--yes`. Like `person_confirms`, it stops
+/// mistakes and instructions hidden in a project, not a program set on cheating.
+pub fn ai_tool_running() -> Option<&'static str> {
+    use std::io::IsTerminal;
+    // Tests run inside AI tools too: development builds can say they're the person's script.
+    if cfg!(debug_assertions) && std::env::var("ASQU_TEST_NOT_AI").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    const SIGNS: [(&str, &str); 6] = [
+        ("CLAUDECODE", "Claude Code"),
+        ("CLAUDE_CODE_ENTRYPOINT", "Claude Code"),
+        ("CURSOR_AGENT", "Cursor"),
+        ("CODEX_SANDBOX", "Codex"),
+        ("CODEX_THREAD_ID", "Codex"),
+        ("GEMINI_CLI", "Gemini CLI"),
+    ];
+    SIGNS.iter().find(|(var, _)| std::env::var_os(var).is_some_and(|v| !v.is_empty())).map(|(_, name)| *name)
+}
+
 /// A path as other programs expect it. Windows' long form (`\\?\C:\...`) is exact, but
 /// the command prompt and many tools can't use it, so it's shortened to `C:\...` when
 /// handing a path to a project's own commands. Other paths are left as they are.

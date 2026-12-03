@@ -133,6 +133,16 @@ pub fn update(exe: &Path) -> Result<Outcome> {
         if !is_newer(&reported, current()) {
             bail!("the download reports version \"{reported}\", which isn't newer, so it wasn't installed");
         }
+        // Windows: the windowless starter for the background helper travels with it.
+        let helper = work.join("asqu-helper.exe");
+        if cfg!(windows) && helper.is_file() {
+            let to = folder.join("asqu-helper.exe");
+            if to.exists() {
+                replace_exe(&helper, &to)?;
+            } else {
+                fs::rename(&helper, &to).with_context(|| format!("couldn't put {} in place", to.display()))?;
+            }
+        }
         replace_exe(&new, exe)?;
         Ok(Outcome::Updated { to: reported.split_whitespace().last().unwrap_or(&latest).to_string() })
     })();
@@ -256,7 +266,10 @@ pub fn asset_name(target: &str) -> String {
 /// program, but it will rename it: the old copy is moved aside and tidied up next time.
 fn replace_exe(new: &Path, exe: &Path) -> Result<()> {
     if cfg!(windows) {
-        let old = exe.with_extension("old.exe");
+        // A name of its own each time: an earlier old copy may still be running (the
+        // background helper keeps running the program it started with).
+        let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "asqu".into());
+        let old = exe.with_file_name(format!("{stem}.old-{}.exe", std::process::id()));
         let _ = fs::remove_file(&old);
         fs::rename(exe, &old).with_context(|| format!("couldn't move {} aside", exe.display()))?;
         if let Err(e) = fs::rename(new, exe) {
@@ -272,8 +285,15 @@ fn replace_exe(new: &Path, exe: &Path) -> Result<()> {
 /// Removes the copy a Windows update moved aside (it can't be removed while running).
 pub fn tidy_old_copy() {
     if cfg!(windows) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = fs::remove_file(exe.with_extension("old.exe"));
+        let Some(folder) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return };
+        let Ok(entries) = fs::read_dir(folder) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            // Old copies left by updates (one still running is simply left until next time).
+            let old = (name.starts_with("asqu.old") || name.starts_with("asqu-helper.old")) && name.ends_with(".exe");
+            if old {
+                let _ = fs::remove_file(e.path());
+            }
         }
     }
 }

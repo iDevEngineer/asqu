@@ -1732,7 +1732,7 @@ fn refuse_linked_folder(dir: &Path) -> Result<()> {
 
 /// Refuses a `.asqu` folder (or the folders and files Asqu writes in it) that is a link.
 fn refuse_planted_links(dir: &Path) -> Result<()> {
-    for name in ["", "large", "tries", "store.db", "store.db-wal", "store.db-shm", ROLLBACK_COPY, ROLLBACK_COPY_V6] {
+    for name in ["", "large", "tries", "store.db", "store.db-wal", "store.db-shm", ROLLBACK_COPY, ROLLBACK_COPY_V6, crate::recording::MARKER] {
         let p = if name.is_empty() { dir.to_path_buf() } else { dir.join(name) };
         if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
             bail!(
