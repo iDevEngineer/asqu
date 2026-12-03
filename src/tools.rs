@@ -298,7 +298,7 @@ pub fn call_from(root: &Path, from: &Path, name: &str, args: &Value, actor: &str
             let mut v = changes_json(&store.try_changes(&name)?);
             v["try"] = json!(name);
             v["next"] = json!(format!("This folder is Try \"{name}\": these files differ from where it started. Keep them with asqu_try_keep; bring in the main project's changes with asqu_try_update."));
-            v["recording"] = crate::recording::check(store.root()).for_worktree().to_json();
+            v["recording"] = crate::recording::check(store.root()).for_worktree(&store, &name).to_json();
             Ok(v)
         }
         "asqu_status" => {
@@ -309,7 +309,7 @@ pub fn call_from(root: &Path, from: &Path, name: &str, args: &Value, actor: &str
         }
         "asqu_brief" => {
             let check = crate::recording::check(store.root());
-            let recording = if here.is_some() { check.for_worktree() } else { check }.to_json();
+            let recording = match &here { Some(n) => check.for_worktree(&store, n), None => check }.to_json();
             let mut v = match crate::hub::brief(&mut store) {
                 Some((v, _)) => v,
                 None => json!({ "linked": false, "note": "This project isn't shared on the Hub, so it has no brief." }),

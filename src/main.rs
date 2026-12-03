@@ -842,12 +842,26 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
 }
 
 /// In a Try's folder: whether its edits are saved by themselves.
-fn worktree_recording_line(store: &Store) -> String {
-    format!(
+fn worktree_recording_line(store: &Store, name: &str) -> String {
+    let status = store.try_status(name).unwrap_or_default();
+    if store.helper_saves_try(name) {
+        "Recording: edits in this folder are saved by themselves (the background helper saves this project's open Tries).".into()
+    } else if !store.is_worktree_try(name) {
         "Recording: edits in this folder are saved when an AI tool with Asqu's hooks finishes a request, or when \
-         someone runs `asqu save` here. The background helper saves only the main project ({}), not this folder.",
-        store.root().display()
-    )
+         someone runs `asqu save` here. The background helper saves only the main project and its Git worktrees."
+            .into()
+    } else if status == "kept" || status == "tossed" {
+        format!(
+            "Recording: this Try was {status}, so nothing saves this folder by itself. Run `asqu save` here to open it \
+             again and record the edits."
+        )
+    } else {
+        format!(
+            "Recording: edits in this folder are saved when an AI tool with Asqu's hooks finishes a request, or when \
+             someone runs `asqu save` here. To have them saved by themselves, the person can run `asqu setup` in {}.",
+            store.root().display()
+        )
+    }
 }
 
 /// `asqu watch --service`: the background helper, started by the system at login.
@@ -870,8 +884,17 @@ fn service_command(settle: u64) -> Result<()> {
     asqu::helper::serve(std::time::Duration::from_secs(settle), move |root| {
         let has_history = |dir: &std::path::Path| dir.join(asqu::store::DIR).join("store.db").is_file();
         let why = Why { actor: who.clone(), ..Default::default() };
-        if has_history(root) {
+        // A listed project saves as itself, even one that is a Git worktree with its own
+        // history. Anything else (a history planted inside a worktree Try) is that Try's.
+        if asqu::helper::listed(root) && has_history(root) {
             Store::open_at(root)?.save(&why)?;
+        } else if let Some(main) = asqu::worktree::main_of(root).filter(|m| has_history(m)) {
+            // An open worktree Try of a listed project: its edits are that Try's. Read
+            // through link-proof folder handles; a kept or tossed Try is never opened again.
+            let mut store = Store::open_at(&main)?;
+            if let Some(name) = store.try_for_path(root) {
+                store.save_try_by_helper(&name, &why)?;
+            }
         }
         // Otherwise nothing: a history taken out (`asqu remove`) is never started again.
         Ok(())
@@ -1171,7 +1194,11 @@ fn try_command(store: &mut Store, cmd: TryCmd) -> Result<()> {
                 KeepOutcome::CheckFailed { check } => {
                     println!("The check failed (`{}`), so nothing was kept. Last output:", printable(&check.command));
                     print_quoted(&check.output);
-                    println!("Fix it in {} and keep again.", store.try_dir(&name).display());
+                    println!(
+                        "Nothing was kept, and the Try's folder holds its own files again ({}). Fix them there and keep \
+                         again; to check against the main project's latest work, run `asqu try update {name}` first.",
+                        store.try_dir(&name).display()
+                    );
                     std::process::exit(1);
                 }
             }
@@ -2312,7 +2339,7 @@ fn main() -> Result<()> {
                 println!("{} file(s) differ from where it started.", c.count());
             }
             println!("Keep its work: `asqu try keep {name}`. Bring in the main project's changes: `asqu try update {name}`.");
-            println!("{}", worktree_recording_line(&store));
+            println!("{}", worktree_recording_line(&store, &name));
         }
         Command::Status => {
             // Newer work from the Hub first, so the answer is about the latest.
@@ -2412,7 +2439,9 @@ fn main() -> Result<()> {
                 } else {
                     println!("Saved Try \"{name}\": {}.", asqu::describe::summarize(&c, None));
                 }
-                println!("{}", worktree_recording_line(&store));
+                if !store.helper_saves_try(&name) {
+                    println!("{}", worktree_recording_line(&store, &name));
+                }
                 return Ok(());
             }
             let why = Why { request: why, actor: actor(), agent, ..Default::default() };

@@ -463,40 +463,211 @@ fn project_with_a_worktree(e: &Env) -> PathBuf {
     e.project.join(".claude/worktrees/fast")
 }
 
-// Until worktrees can be read in a way links can't redirect, the helper (which runs outside
-// any AI tool's sandbox) leaves them alone, and the worktree says plainly how it's saved.
+// The helper (which runs outside any AI tool's sandbox) saves a project's open worktree
+// Tries through link-proof folder handles, and the worktree says plainly how it's saved.
 #[test]
-fn the_helper_leaves_worktrees_alone_and_the_worktree_says_how_its_saved() {
+fn the_helper_saves_open_worktree_tries_and_the_worktree_says_how_its_saved() {
     let e = env();
     let wt = project_with_a_worktree(&e);
     ok(&e.project, &e.home, &["setup", "--yes"]);
+    // Any Asqu command in the worktree records it as a Try; the helper never runs git to find one.
     fs::write(wt.join("app.js"), "v2 in the worktree").unwrap();
+    ok(&wt, &e.home, &["save", "-w", "Worktree edit"]);
+    // With the helper not running, the worktree says how its edits are saved, and how to fix it.
     let out = ok(&wt, &e.home, &["status"]);
     assert!(out.contains("saved when an AI tool with Asqu's hooks finishes a request"), "{out}");
-    assert!(out.contains("The background helper saves only the main project"), "{out}");
-
-    let db = rusqlite::Connection::open(e.project.join(".asqu/store.db")).unwrap();
-    let try_edits = || -> i64 { db.query_row("SELECT COUNT(*) FROM edits WHERE try_id IS NOT NULL", [], |r| r.get(0)).unwrap() };
-    let before = try_edits();
-    let _helper = Running(
-        cmd(&e.project, &e.home, &["watch", "--service", "--settle", "1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(),
-    );
-    wait_for("the helper", || e.project.join(".asqu/watching").is_file());
-    std::thread::sleep(Duration::from_millis(800));
-    fs::write(wt.join("app.js"), "v3 in the worktree").unwrap();
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(try_edits(), before, "the helper must not save a worktree on its own");
-    assert!(!wt.join(".asqu").exists(), "a worktree never gets a history of its own");
-
-    // The AI tools say the same: saving by itself is off in a worktree, whatever the main project says.
+    assert!(out.contains("the person can run `asqu setup` in"), "{out}");
     for tool in ["asqu_status", "asqu_brief"] {
         let v: Value = serde_json::from_str(&ok(&wt, &e.home, &["call", tool])).unwrap();
         assert_eq!(v["recording"]["saving_by_itself"], false, "{tool}: {v}");
     }
 
-    // `asqu save` there still records it, and says how the folder is saved.
-    let out = ok(&wt, &e.home, &["save", "-w", "Worktree edit"]);
-    assert!(out.contains("Saved Try") && out.contains("Recording:"), "{out}");
+    let db = rusqlite::Connection::open(e.project.join(".asqu/store.db")).unwrap();
+    let try_edits = || -> i64 { db.query_row("SELECT COUNT(*) FROM edits WHERE try_id = 'fast'", [], |r| r.get(0)).unwrap() };
+    let _helper = Running(
+        cmd(&e.project, &e.home, &["watch", "--service", "--settle", "1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(),
+    );
+    wait_for("the helper", || e.project.join(".asqu/watching").is_file());
+    std::thread::sleep(Duration::from_millis(800));
+
+    // A Try in Asqu's own folder isn't one the helper saves, and says so.
+    ok(&e.project, &e.home, &["try", "start", "own"]);
+    let own = e.project.join(".asqu/tries/own");
+    let out = ok(&own, &e.home, &["status"]);
+    assert!(out.contains("The background helper saves only the main project and its Git worktrees"), "{out}");
+    for tool in ["asqu_status", "asqu_brief"] {
+        let v: Value = serde_json::from_str(&ok(&own, &e.home, &["call", tool])).unwrap();
+        assert_eq!(v["recording"]["saving_by_itself"], false, "{tool}: {v}");
+    }
+
+    let out = ok(&wt, &e.home, &["status"]);
+    assert!(out.contains("saved by themselves (the background helper saves this project's open Tries)"), "{out}");
+    for tool in ["asqu_status", "asqu_brief"] {
+        let v: Value = serde_json::from_str(&ok(&wt, &e.home, &["call", tool])).unwrap();
+        assert_eq!(v["recording"]["saving_by_itself"], true, "{tool}: {v}");
+    }
+
+    // `asqu save` there has no reminder to give.
+    fs::write(wt.join("app.js"), "v2b in the worktree").unwrap();
+    let out = ok(&wt, &e.home, &["save", "-w", "Another edit"]);
+    assert!(!out.contains("Recording:"), "{out}");
+    let before = try_edits();
+
+    // An edit with no command run is saved by the helper, into the Try.
+    fs::write(wt.join("app.js"), "v3 in the worktree").unwrap();
+    wait_for("the helper to save the worktree", || try_edits() > before);
+    assert!(!wt.join(".asqu").exists(), "a worktree never gets a history of its own");
+
+    // A tossed Try is left alone: the helper neither saves nor reopens it.
+    ok(&e.project, &e.home, &["try", "toss", "fast"]);
+    let after_toss = try_edits();
+    fs::write(wt.join("app.js"), "v4 after the toss").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(try_edits(), after_toss, "the helper must not save a tossed Try");
+    assert!(
+        ok(&e.project, &e.home, &["try", "list"]).lines().any(|l| l.starts_with("fast") && l.contains("tossed")),
+        "the helper must not reopen a tossed Try"
+    );
+    // And the worktree says so: nothing saves it by itself now.
+    let out = ok(&wt, &e.home, &["status"]);
+    assert!(out.contains("this Try was tossed, so nothing saves this folder by itself"), "{out}");
+    for tool in ["asqu_status", "asqu_brief"] {
+        let v: Value = serde_json::from_str(&ok(&wt, &e.home, &["call", tool])).unwrap();
+        assert_eq!(v["recording"]["saving_by_itself"], false, "{tool}: {v}");
+    }
+}
+
+#[test]
+fn the_helper_picks_up_a_new_worktree_try_and_waits_out_a_keep() {
+    let e = env();
+    let wt = project_with_a_worktree(&e);
+    ok(&e.project, &e.home, &["setup", "--yes"]);
+    let db = rusqlite::Connection::open(e.project.join(".asqu/store.db")).unwrap();
+    let try_edits = || -> i64 { db.query_row("SELECT COUNT(*) FROM edits WHERE try_id = 'fast'", [], |r| r.get(0)).unwrap() };
+    let _helper = Running(
+        cmd(&e.project, &e.home, &["watch", "--service", "--settle", "1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(),
+    );
+    wait_for("the helper", || e.project.join(".asqu/watching").is_file());
+
+    // A worktree first recorded as a Try while the helper runs is picked up.
+    fs::write(wt.join("app.js"), "v2").unwrap();
+    ok(&wt, &e.home, &["save", "-w", "First"]);
+    let before = try_edits();
+    std::thread::sleep(Duration::from_millis(800));
+    fs::write(wt.join("app.js"), "v3").unwrap();
+    wait_for("the helper to pick up the new Try", || try_edits() > before);
+
+    // While a keep is checking, the helper leaves the Try alone (the keep has written the
+    // combined result there). Once that keep is gone, even killed, it saves the Try again.
+    let check = if cfg!(windows) { "ping -n 30 127.0.0.1 >NUL" } else { "sleep 30" };
+    fs::write(e.project.join("asqu.toml"), format!("check = {check:?}\n")).unwrap();
+    ok(&e.project, &e.home, &["save", "-w", "A slow check"]);
+    let name = "fast";
+    let keep = Running(
+        cmd(&e.project, &e.home, &["try", "keep", name, "--trust-check", "--yes"])
+            .env("ASQU_TEST_PERSON", "1") // allowing a check is the person's to do
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // The keep has started its check once it holds its lock.
+    wait_for("the keep to start its check", || {
+        fs::read_dir(e.home.join("busy")).is_ok_and(|mut d| d.next().is_some())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let during = try_edits();
+    fs::write(wt.join("app.js"), "v4 during the keep").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(try_edits(), during, "the helper must leave a Try alone while a keep writes into it");
+    drop(keep);
+    // The keep stopped with its combined result still in the folder. The helper only reads,
+    // so it records nothing until the next save there puts the Try's own files back.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(try_edits(), during, "the helper must not record a stopped keep's combined result");
+    let out = ok(&wt, &e.home, &["save", "-w", "After the stopped keep"]);
+    assert!(out.contains("app.js"), "{out}");
+    let mains = ["asqu.toml", "AGENTS.md", ".gitignore"];
+    let all: Vec<String> = db
+        .prepare("SELECT path FROM edits WHERE try_id = 'fast'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(!all.iter().any(|p| mains.contains(&p.as_str())), "the main project's files counted as the Try's work: {all:?}");
+    assert!(!wt.join("asqu.toml").exists(), "the keep's combined result must be put back");
+    assert_eq!(fs::read_to_string(wt.join("app.js")).unwrap(), "v4 during the keep");
+}
+
+#[test]
+fn a_stopped_keep_survives_the_daily_tidy() {
+    let e = env();
+    ok(&e.project, &e.home, &["save", "-w", "Start"]);
+    let dir = ok(&e.project, &e.home, &["try", "start", "x"]);
+    let t = e.project.join(".asqu/tries/x");
+    assert!(t.is_dir(), "{dir}");
+    fs::write(t.join("app.js"), "the Try's work").unwrap();
+    ok(&t, &e.home, &["save", "-w", "Try work"]);
+    let check = if cfg!(windows) { "ping -n 30 127.0.0.1 >NUL" } else { "sleep 30" };
+    fs::write(e.project.join("asqu.toml"), format!("check = {check:?}\n")).unwrap();
+    ok(&e.project, &e.home, &["save", "-w", "A slow check"]);
+    let keep = Running(
+        cmd(&e.project, &e.home, &["try", "keep", "x", "--trust-check", "--yes"])
+            .env("ASQU_TEST_PERSON", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the keep to start its check", || fs::read_dir(e.home.join("busy")).is_ok_and(|mut d| d.next().is_some()));
+    wait_for("the combined result in the Try", || t.join("asqu.toml").exists());
+    std::thread::sleep(Duration::from_millis(300));
+    drop(keep); // stopped mid-check, as Ctrl+C would
+
+    // A day later, the tidy: every stored version is over an hour old.
+    {
+        let db = rusqlite::Connection::open(e.project.join(".asqu/store.db")).unwrap();
+        db.execute("UPDATE blobs SET ts = ts - 7200", []).unwrap();
+    }
+    ok(&e.project, &e.home, &["tidy"]);
+    // The Try's own files come back at its next save, and it can still be kept or tossed.
+    ok(&t, &e.home, &["save", "-w", "Back to work"]);
+    assert!(!t.join("asqu.toml").exists(), "the keep's combined result must be put back");
+    assert_eq!(fs::read_to_string(t.join("app.js")).unwrap(), "the Try's work");
+    ok(&e.project, &e.home, &["try", "toss", "x"]);
+}
+
+#[test]
+fn a_listed_project_that_is_a_worktree_with_its_own_history_is_still_saved() {
+    let e = env();
+    fs::write(e.project.join(".gitignore"), "wt/\n").unwrap();
+    git(&e.project, &["init", "-q"]);
+    git(&e.project, &["add", "."]);
+    git(&e.project, &["commit", "-qm", "start"]);
+    git(&e.project, &["worktree", "add", "-q", "wt", "-b", "side"]);
+    let wt = e.project.join("wt");
+    fs::write(wt.join("app.js"), "v1").unwrap();
+    // Asqu run there with no git to ask: the worktree gets a history of its own.
+    let (done, out) = {
+        let o = cmd(&wt, &e.home, &["save", "-w", "Start"]).env("PATH", "/nonexistent").output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    assert!(done, "{out}");
+    assert!(wt.join(".asqu/store.db").is_file(), "{out}");
+    ok(&wt, &e.home, &["setup", "--yes"]);
+    ok(&e.project, &e.home, &["save", "-w", "Main start"]); // the main project has a history too
+
+    let db = rusqlite::Connection::open(wt.join(".asqu/store.db")).unwrap();
+    let entries = || -> i64 { db.query_row("SELECT COUNT(*) FROM edits", [], |r| r.get(0)).unwrap() };
+    let _helper = Running(
+        cmd(&e.project, &e.home, &["watch", "--service", "--settle", "1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(),
+    );
+    wait_for("the helper", || wt.join(".asqu/watching").is_file());
+    std::thread::sleep(Duration::from_millis(800));
+    let before = entries();
+    fs::write(wt.join("app.js"), "v2").unwrap();
+    wait_for("the helper to save the worktree as its own project", || entries() > before);
 }
 
 // Two saves of one Try at once (an AI tool's hook and `asqu save`) record each edit once.

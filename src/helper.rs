@@ -472,6 +472,27 @@ fn usable(root: &Path) -> bool {
     root.join(crate::store::DIR).join("store.db").is_file()
 }
 
+/// What the helper watches for a project: its folder, and the folders of its open Tries
+/// that are Git worktrees (an AI tool's own working folder, say). Only worktrees already
+/// recorded as Tries (by any Asqu command or AI hook run there): the helper never runs git.
+fn folders_of(root: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    // Never opened (and so never started) where the history has been taken out.
+    if !usable(root) {
+        return out;
+    }
+    if let Ok(store) = crate::store::Store::open_quietly(root) {
+        out.extend(store.worktree_try_folders());
+    }
+    out
+}
+
+/// Is the helper saving this project's open worktree Tries? Only while it really is
+/// saving the project itself.
+pub fn saves(root: &Path) -> bool {
+    listed(root) && installed() && (running() || !for_real()) && crate::recording::watching_now(root)
+}
+
 /// Polls a listed project may be missing for (a folder briefly swapped or a disk
 /// reconnecting) before it's taken off the list: about a minute.
 const MISSING_POLLS: u32 = 12;
@@ -526,9 +547,8 @@ where
                 write_list(&now)
             });
         }
-        // Every folder to watch: each project's own folder. Worktree Tries are left to the
-        // AI tool's hooks and `asqu save` until they can be read in a way links can't redirect.
-        let folders: Vec<PathBuf> = keep;
+        // Every folder to watch: each project, and its open worktree Tries.
+        let folders: Vec<PathBuf> = keep.iter().flat_map(|p| folders_of(p)).collect();
         // Stop the ones no longer wanted.
         let off: Vec<PathBuf> = running.keys().filter(|p| !folders.contains(p)).cloned().collect();
         for p in off {
@@ -551,9 +571,20 @@ where
             let stop = Arc::new(AtomicBool::new(false));
             let (s, root, save) = (stop.clone(), p.clone(), save.clone());
             let handle = std::thread::spawn(move || {
-                // Changes made while nothing was watching are saved first.
-                if let Err(e) = save(&root) {
-                    eprintln!("asqu: save failed in {}: {e:#}", root.display());
+                // Changes made while nothing was watching are saved first (once a keep
+                // writing into the folder is done).
+                loop {
+                    match save(&root) {
+                        Err(e) if e.is::<crate::watch::TryLater>() && !s.load(Ordering::Relaxed) => {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        Err(e) if e.is::<crate::watch::TryLater>() => break,
+                        Err(e) => {
+                            eprintln!("asqu: save failed in {}: {e:#}", root.display());
+                            break;
+                        }
+                        Ok(()) => break,
+                    }
                 }
                 if let Err(e) = crate::watch::run_until(&root, settle, &s, || save(&root)) {
                     eprintln!("asqu: stopped watching {}: {e:#}", root.display());

@@ -14,8 +14,10 @@ use std::time::{Duration, SystemTime};
 
 /// The file a running watcher refreshes, inside the project's `.asqu` folder.
 pub const MARKER: &str = "watching";
-/// How often a watcher refreshes it.
-pub const REFRESH: Duration = Duration::from_secs(5);
+/// How often a watcher refreshes it: well inside the time it counts as fresh.
+pub fn refresh() -> Duration {
+    (fresh() / 3).min(Duration::from_secs(5))
+}
 /// Older than this, the watcher is taken to have stopped (Ctrl+C can't clean up).
 fn fresh() -> Duration {
     // Development and test builds can shorten it, so tests needn't wait.
@@ -130,17 +132,31 @@ impl Recording {
         ))
     }
 
-    /// For a Try's own folder (a Git worktree): the background helper saves only the main
-    /// project's folder, so saving by itself is off here whatever the main project says.
-    pub fn for_worktree(mut self) -> Self {
+    /// For a Try's own folder (a Git worktree): saved by itself only while the background
+    /// helper is saving the main project and the Try is open (it saves open Tries too).
+    pub fn for_worktree(mut self, store: &crate::store::Store, name: &str) -> Self {
+        if store.helper_saves_try(name) {
+            return self;
+        }
+        let status = store.try_status(name).unwrap_or_default();
+        let closed = status == "kept" || status == "tossed";
+        let own_folder = !store.is_worktree_try(name);
         for i in self.items.iter_mut().filter(|i| i.key == "saving") {
             i.on = false;
             i.what = "Other changes in this folder are saved by themselves".into();
-            i.why_off = Some("the background helper saves only the main project, not a Git worktree".into());
-            i.fix = Some(
-                "edits here are saved when an AI tool with Asqu's hooks finishes a request; otherwise run `asqu save` here"
-                    .into(),
-            );
+            if own_folder {
+                i.why_off = Some("the background helper saves only the main project and its Git worktrees".into());
+                i.fix = Some("edits here are saved when an AI tool with Asqu's hooks finishes a request, or with `asqu save` here".into());
+            } else if closed {
+                i.why_off = Some(format!("this Try was {status}, so the background helper leaves it alone"));
+                i.fix = Some("run `asqu save` here to open the Try again and record the edits".into());
+            } else {
+                i.why_off = Some("the background helper isn't saving this project".into());
+                i.fix = Some(format!(
+                    "the person can run `asqu setup` in {}; until then edits here are saved when an AI tool with Asqu's hooks finishes a request, or with `asqu save` here",
+                    store.root().display()
+                ));
+            }
         }
         self
     }

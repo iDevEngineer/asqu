@@ -34,6 +34,19 @@ pub fn run_until(
     run_inner(root, settle, stop, on_change, None::<(Duration, fn() -> Result<()>)>)
 }
 
+/// A save that couldn't happen yet (a keep is writing into the folder): the watcher tries
+/// again shortly, so an edit made meanwhile is still saved once it can be.
+#[derive(Debug)]
+pub struct TryLater;
+
+impl std::fmt::Display for TryLater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not yet: something is writing into this folder")
+    }
+}
+
+impl std::error::Error for TryLater {}
+
 fn run_inner<C: FnMut() -> Result<()>>(
     root: &Path,
     settle: Duration,
@@ -48,21 +61,29 @@ fn run_inner<C: FnMut() -> Result<()>>(
     // So `asqu status` (and AI tools) can tell that something is saving here right now.
     crate::recording::touch_marker(root);
     let mut last_touch = Instant::now();
+    let mut retry_at: Option<Instant> = None;
+    let mut save = |retry_at: &mut Option<Instant>| match on_change() {
+        Ok(()) => *retry_at = None,
+        Err(e) if e.is::<TryLater>() => *retry_at = Some(Instant::now() + settle.max(Duration::from_secs(1))),
+        Err(e) => {
+            *retry_at = None;
+            eprintln!("asqu: save failed: {e:#}");
+        }
+    };
 
     while !stop.load(Ordering::Relaxed) {
-        if last_touch.elapsed() >= crate::recording::REFRESH {
+        if last_touch.elapsed() >= crate::recording::refresh() {
             crate::recording::touch_marker(root);
             last_touch = Instant::now();
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Ok(events)) if events.iter().any(|e| !is_internal(root, &e.path)) => {
-                if let Err(e) = on_change() {
-                    eprintln!("asqu: save failed: {e:#}");
-                }
-            }
+            Ok(Ok(events)) if events.iter().any(|e| !is_internal(root, &e.path)) => save(&mut retry_at),
             Ok(Ok(_)) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Err(e)) => eprintln!("asqu: watch error: {e:?}"),
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if retry_at.is_some_and(|t| Instant::now() >= t) {
+            save(&mut retry_at);
         }
         if let Some((every, on_check)) = check.as_mut() {
             if last_check.elapsed() >= *every {
