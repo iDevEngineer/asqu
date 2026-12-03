@@ -346,12 +346,20 @@ impl Store {
         let path = self.busy_lock_path(name).context("can't find your own Asqu folder")?;
         fs::create_dir_all(path.parent().context("no folder for the lock")?)?;
         let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-        match f.try_lock() {
-            Ok(()) => Ok(f),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                bail!("another keep or update of Try \"{name}\" is running; wait for it to finish, then try again")
+        let mut tries = 0;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                // Only just let go of (see `refuse_if_busy`): wait up to about a second.
+                Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("another keep or update of Try \"{name}\" is running; wait for it to finish, then try again")
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e).context("couldn't take the Try's lock"),
             }
-            Err(std::fs::TryLockError::Error(e)) => Err(e).context("couldn't take the Try's lock"),
         }
     }
 
@@ -393,6 +401,14 @@ impl Store {
 
     /// Stops a keep or update of a Try another one is already working on, before it records anything.
     fn refuse_if_busy(&self, name: &str) -> Result<()> {
+        // A keep that has only just finished can leave its lock held for a moment (by a
+        // program it was starting), so wait up to about a second before saying no.
+        for _ in 0..20 {
+            if !self.is_busy(name) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if self.is_busy(name) {
             bail!("another keep or update of Try \"{name}\" is running; wait for it to finish, then try again");
         }
