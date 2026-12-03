@@ -114,7 +114,20 @@ fn a_backup_stopped_part_way_leaves_the_earlier_backup_whole() {
     let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(backup.join("info.json")).unwrap()).unwrap();
     assert_eq!(info["seq"], 2);
     assert_eq!(fs::read_dir(backup.join("large")).unwrap().count(), 2);
-    // Backups leave no temporary copies (or SQLite's side files) behind in `.asqu`.
+}
+
+/// Backups leave no temporary copies (or SQLite's side files) behind in `.asqu`.
+#[test]
+fn backups_leave_nothing_behind_in_the_history_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let p = project(t.path());
+    let place = t.path().join("disk");
+    ok(asqu(&p, &home, &["save", "-w", "First version"]));
+    ok(asqu(&p, &home, &["link", place.to_str().unwrap()]));
+    fs::write(p.join("index.html"), "<h1>Shop 2</h1>").unwrap();
+    ok(asqu(&p, &home, &["save", "-w", "Second"]));
+    ok(asqu(&p, &home, &["backup"]));
     let left: Vec<String> = fs::read_dir(p.join(".asqu"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

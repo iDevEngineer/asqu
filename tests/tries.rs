@@ -411,6 +411,30 @@ fn edits_made_in_the_main_project_while_the_check_runs_are_never_written_over() 
     assert!(store.verify().unwrap().is_empty());
 }
 
+/// Putting the Try's folder back after that stop never touches a file written there while
+/// the check ran: it stays as the Try's new work.
+#[test]
+fn work_written_in_the_try_during_the_check_survives_the_stop() {
+    let (dir, mut store) = setup();
+    let check = if cfg!(windows) {
+        "echo during>> doc.md & echo x> ..\\..\\..\\other.txt"
+    } else {
+        "echo during >> doc.md && echo x > ../../../other.txt"
+    };
+    fs::write(dir.path().join("asqu.toml"), format!("check = {check:?}\n")).unwrap();
+    store.save(&Why::default()).unwrap();
+
+    let t = store.start_try("t", "", "t").unwrap();
+    fs::write(t.join("app.js"), "line1\nTRY\nline3\n").unwrap();
+    fs::write(dir.path().join("doc.md"), "main's doc\n").unwrap();
+    store.save(&Why::default()).unwrap();
+    let allow = KeepOptions { trust_check: true, ..Default::default() };
+    let err = store.keep_try("t", allow, "t").unwrap_err().to_string();
+    assert!(err.contains("changed while the check was running"), "{err}");
+    let doc = read(&t.join("doc.md"));
+    assert!(doc.contains("main's doc") && doc.contains("during"), "{doc}");
+}
+
 /// After a keep stopped because the main project changed during the check, the Try's
 /// folder holds only the Try's own work again: keeping again never brings back what the
 /// main project removed meanwhile.

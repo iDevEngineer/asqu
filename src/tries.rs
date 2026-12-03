@@ -954,9 +954,17 @@ impl Store {
                 // The Try's folder holds the combined result it was checked on. Put its own
                 // files back, or keeping again would count the main project's files as the
                 // Try's work and write over what the main project did meanwhile.
+                // Only files still exactly as Asqu wrote them: anything written there during
+                // the check (an AI still working, the check itself) stays as new work.
                 if wrote_combined {
                     let dir = self.try_dir(name);
-                    self.apply(&dir, &Store::diff(&merged, &theirs), &theirs)?;
+                    let now = self.snapshot_dir(&self.conn, &dir, false, Some(&merged))?;
+                    let untouched = |p: &String| now.get(p) == merged.get(p);
+                    let mut back = Store::diff(&merged, &theirs);
+                    back.added.retain(untouched);
+                    back.modified.retain(untouched);
+                    back.deleted.retain(untouched);
+                    self.apply(&dir, &back, &theirs)?;
                 }
                 bail!(
                     "the main project changed while the check was running, so nothing was kept. \
