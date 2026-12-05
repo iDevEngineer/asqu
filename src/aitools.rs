@@ -48,7 +48,9 @@ pub const TOOLS: &[AiTool] = &[
         file: ".claude/settings.local.json",
         format: Format::Grouped { wrapped: true },
         events: &[
+            ("SessionStart", None, "start"),
             ("UserPromptSubmit", None, "prompt"),
+            ("PreToolUse", Some("Edit|Write|MultiEdit|NotebookEdit"), "start"),
             (
                 "PostToolUse",
                 Some("Edit|Write|MultiEdit|NotebookEdit"),
@@ -64,7 +66,9 @@ pub const TOOLS: &[AiTool] = &[
         file: ".codex/hooks.json",
         format: Format::Grouped { wrapped: true },
         events: &[
+            ("SessionStart", None, "start"),
             ("UserPromptSubmit", None, "prompt"),
+            ("PreToolUse", Some("apply_patch|Edit|Write"), "start"),
             ("PostToolUse", Some("apply_patch|Edit|Write"), "edit"),
             ("Stop", None, "done"),
         ],
@@ -88,7 +92,9 @@ pub const TOOLS: &[AiTool] = &[
         file: ".gemini/settings.json",
         format: Format::Grouped { wrapped: true },
         events: &[
+            ("SessionStart", None, "start"),
             ("BeforeAgent", None, "prompt"),
+            ("BeforeTool", Some("write_file|replace"), "start"),
             ("AfterTool", Some("write_file|replace"), "edit"),
             ("AfterAgent", None, "done"),
         ],
@@ -113,6 +119,7 @@ pub const TOOLS: &[AiTool] = &[
         format: Format::Flat { version: None },
         events: &[
             ("pre_user_prompt", None, "prompt"),
+            ("pre_write_code", None, "start"),
             ("post_write_code", None, "edit"),
             ("post_cascade_response", None, "done"),
         ],
@@ -135,7 +142,12 @@ pub const TOOLS: &[AiTool] = &[
         name: "Factory Droid",
         file: ".factory/hooks.json",
         format: Format::Grouped { wrapped: false },
-        events: PROMPT_EDIT_DONE,
+        events: &[
+            ("SessionStart", None, "start"),
+            ("UserPromptSubmit", None, "prompt"),
+            ("PostToolUse", None, "edit"),
+            ("Stop", None, "done"),
+        ],
         hint: ".factory",
     },
     AiTool {
@@ -187,6 +199,34 @@ impl AiTool {
             return root.join(".windsurf/hooks.json");
         }
         root.join(self.file)
+    }
+
+    /// The settings with each of Asqu's hooks that isn't there yet added, and nothing else
+    /// changed. `None` for a layout that can't be added to this way.
+    fn add_missing(&self, mut root: Value) -> Option<Value> {
+        let hooks = match self.format {
+            Format::Grouped { wrapped: true } | Format::Flat { .. } => root.get_mut("hooks")?.as_object_mut()?,
+            Format::Grouped { wrapped: false } => root.as_object_mut()?,
+            _ => return None,
+        };
+        for (event, matcher, kind) in self.events {
+            let cmd = command(self, kind);
+            let list = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
+            let entries = list.as_array_mut()?;
+            if asqu_commands(&Value::Array(entries.clone())).contains(&cmd) {
+                continue;
+            }
+            if matches!(self.format, Format::Flat { .. }) {
+                entries.push(json!({ "command": cmd }));
+            } else {
+                let mut group = json!({ "hooks": [{ "type": "command", "command": cmd }] });
+                if let Some(m) = matcher {
+                    group["matcher"] = json!(m);
+                }
+                entries.push(group);
+            }
+        }
+        Some(root)
     }
 
     fn whole_file_is_ours(&self) -> bool {
@@ -357,13 +397,95 @@ pub fn plan(root: &Path, tool: &'static AiTool) -> Result<Plan> {
     })
 }
 
+/// Every hook command in a tool's settings that is one of Asqu's.
+fn asqu_commands(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                match (k.as_str(), x) {
+                    ("command" | "bash", Value::String(c)) if is_asqu(c) => out.push(c.clone()),
+                    _ => out.extend(asqu_commands(x)),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| out.extend(asqu_commands(x))),
+        _ => {}
+    }
+    out
+}
+
+/// Does this tool's settings for the project hold any of Asqu's hook commands (from any
+/// version)? Only a real Asqu command counts: an empty or unrelated hooks section doesn't.
+pub fn has_ours(root: &Path, tool: &'static AiTool) -> bool {
+    let Ok(file) = safe_path(root, &tool.path(root)) else { return false };
+    // Only hooks that record count: a lone hook for the request text records nothing.
+    read(&file).is_ok_and(|current| {
+        asqu_commands(&current).iter().any(|c| c.contains("event edit") || c.contains("event done"))
+    })
+}
+
+/// Adds the hooks a newer Asqu needs to the settings of the tool named `ai`, once per
+/// settings file, and only where the person switched Asqu's hooks on with `asqu setup`
+/// and left them as setup wrote them (all of an older Asqu's standard hooks there, and
+/// none changed). Only adds: nothing in the file is changed or removed, so a person's own
+/// edits, or hooks they took out, are never undone. Quiet: a problem leaves the file as it was.
+pub fn refresh_if_ours(root: &Path, ai: &str) {
+    let Some(tool) = find(ai) else { return };
+    if !matches!(tool.format, Format::Grouped { .. } | Format::Flat { .. }) {
+        return;
+    }
+    let Ok(file) = safe_path(root, &tool.path(root)) else { return };
+    let Some(done) = updated_note(&file) else { return };
+    if done.exists() {
+        return;
+    }
+    let Ok(current) = read(&file) else { return };
+    let present = asqu_commands(&current);
+    let standard: Vec<String> = tool.events.iter().map(|(_, _, k)| command(tool, k)).collect();
+    let old_set = ["prompt", "edit", "done"].map(|k| command(tool, k));
+    if present.is_empty()
+        || present.iter().any(|c| !standard.contains(c))
+        || old_set.iter().any(|c| !present.contains(c))
+    {
+        return; // not as setup wrote it: left to the person (`asqu setup`)
+    }
+    let Some(wanted) = tool.add_missing(current.clone()) else { return };
+    if wanted != current && write_whole(&file, &wanted).is_err() {
+        return;
+    }
+    note_updated(&file);
+}
+
+/// The note (in the person's Asqu folder) that a settings file already has this version's
+/// hooks, so they're never added again behind the person's back.
+fn updated_note(file: &Path) -> Option<PathBuf> {
+    let f = file.canonicalize().ok()?;
+    crate::sign::home().map(|h| h.join("hooks-updated").join(crate::hash::hex(&crate::hash::of(f.to_string_lossy().as_bytes()))))
+}
+
+fn note_updated(file: &Path) {
+    if let Some(done) = updated_note(file) {
+        let _ = done.parent().map(fs::create_dir_all);
+        let _ = fs::write(&done, b"");
+    }
+}
+
+/// Writes a settings file whole: to a new file (a fresh random name, never one already
+/// there, so a planted link is never written through), then put in its place, so the
+/// tool never reads it half-written.
+fn write_whole(file: &Path, v: &Value) -> Result<()> {
+    crate::store::write_file_safely(file, (serde_json::to_string_pretty(v)? + "\n").as_bytes())
+}
+
 /// Switches on `asqu event` in this tool's settings for the project. Returns the file.
 pub fn apply(root: &Path, tool: &'static AiTool) -> Result<PathBuf> {
     let file = safe_path(root, &tool.path(root))?;
     let wanted = tool.change(read(&file)?, true)?;
     let dir = file.parent().context("bad settings path")?;
     fs::create_dir_all(dir).with_context(|| format!("couldn't make {}", dir.display()))?;
-    fs::write(&file, serde_json::to_string_pretty(&wanted)? + "\n").with_context(|| format!("couldn't write {}", file.display()))?;
+    write_whole(&file, &wanted).with_context(|| format!("couldn't write {}", file.display()))?;
+    note_updated(&file); // set up as this version wants: nothing to add later
     Ok(file)
 }
 
@@ -389,7 +511,7 @@ pub fn remove_all(root: &Path) -> Result<Vec<PathBuf>> {
         if tool.whole_file_is_ours() || nothing_left {
             fs::remove_file(&file)?;
         } else {
-            fs::write(&file, serde_json::to_string_pretty(&after)? + "\n")?;
+            write_whole(&file, &after)?;
         }
         changed.push(file);
     }

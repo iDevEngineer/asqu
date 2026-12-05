@@ -585,6 +585,10 @@ fn the_helper_picks_up_a_new_worktree_try_and_waits_out_a_keep() {
     // so it records nothing until the next save there puts the Try's own files back.
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(try_edits(), during, "the helper must not record a stopped keep's combined result");
+    // Nor put anything back itself: the helper never writes in a Try's folder.
+    assert!(wt.join("asqu.toml").exists(), "the helper wrote in the Try's folder");
+    let status = ok(&wt, &e.home, &["status"]);
+    assert!(status.contains("a keep of this Try stopped on the way"), "{status}");
     let out = ok(&wt, &e.home, &["save", "-w", "After the stopped keep"]);
     assert!(out.contains("app.js"), "{out}");
     let mains = ["asqu.toml", "AGENTS.md", ".gitignore"];

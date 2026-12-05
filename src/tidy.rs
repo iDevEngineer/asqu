@@ -223,11 +223,7 @@ impl Store {
         }
         // A keep that stopped on the way: the two file lists its note names, until the Try's
         // files are put back (only lists still stored: a stale note never fails the tidy).
-        let notes: Vec<String> = {
-            let mut stmt = self.conn.prepare("SELECT value FROM meta WHERE substr(key, 1, 13) = 'try_combined:'")?;
-            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let notes: Vec<String> = self.combined_notes()?;
         for h in notes.iter().flat_map(|v| v.split(':')).filter_map(hex_hash) {
             if self.conn.query_row("SELECT 1 FROM blobs WHERE hash = ?1", [&h[..]], |_| Ok(())).optional()?.is_some() {
                 manifests.insert(h);

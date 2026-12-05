@@ -141,12 +141,16 @@ impl Recording {
         let status = store.try_status(name).unwrap_or_default();
         let closed = status == "kept" || status == "tossed";
         let own_folder = !store.is_worktree_try(name);
+        let stopped_keep = store.combined_note(name).is_some();
         for i in self.items.iter_mut().filter(|i| i.key == "saving") {
             i.on = false;
             i.what = "Other changes in this folder are saved by themselves".into();
             if own_folder {
                 i.why_off = Some("the background helper saves only the main project and its Git worktrees".into());
                 i.fix = Some("edits here are saved when an AI tool with Asqu's hooks finishes a request, or with `asqu save` here".into());
+            } else if stopped_keep {
+                i.why_off = Some("a keep of this Try stopped on the way, and the helper waits for its files to be put back".into());
+                i.fix = Some("run `asqu save` here (or let an AI hook do it): the Try's own files go back, then it is saved by itself again".into());
             } else if closed {
                 i.why_off = Some(format!("this Try was {status}, so the background helper leaves it alone"));
                 i.fix = Some("run `asqu save` here to open the Try again and record the edits".into());
@@ -183,7 +187,8 @@ pub fn check(root: &Path) -> Recording {
     // AI tools found here: is Asqu's hook switched on in each?
     for tool in crate::aitools::detected(root) {
         let plan = crate::aitools::plan(root, tool);
-        let on = plan.as_ref().is_ok_and(|p| p.up_to_date);
+        // Hooks an older Asqu set still record; the next event brings them up to date.
+        let on = plan.as_ref().is_ok_and(|p| p.up_to_date) || (plan.is_ok() && crate::aitools::has_ours(root, tool));
         // A settings file Asqu can't read or won't change: setup can't fix that by itself.
         let (why_off, fix) = match &plan {
             Ok(_) if on => (None, None),

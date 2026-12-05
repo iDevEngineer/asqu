@@ -992,3 +992,552 @@ fn a_try_whose_check_couldnt_run_is_never_the_suggestion() {
     assert!(out.contains("couldn't run"), "{out}");
     assert!(!out.contains("Suggested:") && out.contains("No suggestion: its check couldn't run"), "{out}");
 }
+
+// Git LFS and clean/smudge filters keep files in git in a different form from the one in
+// the folder, so no copy inside the project matches git's id. A worktree whose files are
+// still versions the main project saved is linked from those copies, and keeping it never
+// undoes the main project's own later changes.
+#[test]
+fn a_worktree_in_a_project_with_a_git_filter_is_still_a_try() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    run(&main, &home, "git", &["init", "-q"]);
+    run(&main, &home, "git", &["config", "filter.up.clean", "tr a-z A-Z"]);
+    run(&main, &home, "git", &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    fs::write(main.join(".gitattributes"), "*.txt filter=up\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(main.join("app.txt"), "one\ntwo\n").unwrap();
+    fs::write(main.join("other.txt"), "other\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "start"]);
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+
+    let wt = worktree(&main, &home, "filtered");
+    assert_eq!(text(&wt.join("app.txt")), "one\ntwo\n");
+    // First used before its files change (with any other filter, a file changed before
+    // Asqu first sees the worktree can't be matched: see the next test).
+    let (ok, out) = attempt(&wt, &home, &["status"]);
+    assert!(ok, "{out}");
+    // The main project moves on before the worktree is first used.
+    fs::write(main.join("other.txt"), "other, newer\n").unwrap();
+    run(&main, &home, ASQU, &["save", "-w", "Main moved on"]);
+
+    fs::write(wt.join("app.txt"), "one\ntwo\nthree\n").unwrap();
+    let (ok, out) = attempt(&wt, &home, &["save", "-w", "Added three"]);
+    assert!(ok, "{out}");
+    assert!(!wt.join(".asqu").exists(), "the worktree got a history of its own: {out}");
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("filtered"));
+
+    let (ok, out) = attempt(&main, &home, &["try", "keep", "filtered", "--yes"]);
+    assert!(ok, "{out}");
+    assert_eq!(text(&main.join("app.txt")), "one\ntwo\nthree\n");
+    assert_eq!(text(&main.join("other.txt")), "other, newer\n", "keeping undid the main project's change");
+}
+
+// A worktree whose starting files can't be matched to anything the main project saved
+// stays a project of its own, and says why in one plain line.
+#[test]
+fn a_worktree_that_cant_be_confirmed_says_so() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    run(&main, &home, "git", &["init", "-q"]);
+    run(&main, &home, "git", &["config", "filter.up.clean", "tr a-z A-Z"]);
+    run(&main, &home, "git", &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    fs::write(main.join(".gitattributes"), "*.txt filter=up\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(main.join("app.txt"), "one\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "start"]);
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "edited");
+    // Changed before Asqu ever sees the worktree: nothing saved matches it.
+    fs::write(wt.join("app.txt"), "one, changed early\n").unwrap();
+    let (ok, out) = attempt(&wt, &home, &["save", "-w", "Early"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("isn't a Try of that project"), "{out}");
+    assert!(wt.join(".asqu/store.db").is_file());
+}
+
+// Git LFS keeps a standard pointer in git, which Asqu can rebuild from the copies it saved,
+// so an LFS worktree is a Try even when its files changed before Asqu first saw it.
+#[cfg(unix)]
+#[test]
+fn a_git_lfs_worktree_changed_before_asqu_sees_it_is_still_a_try() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    lfs_stand_in(t.path(), &main, &home);
+    fs::write(main.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(main.join("model.bin"), "big file, version one\n").unwrap();
+    fs::write(main.join("notes.txt"), "notes\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "start"]);
+    let blob = run(&main, &home, "git", &["cat-file", "-p", "HEAD:model.bin"]);
+    assert!(blob.starts_with("version https://git-lfs.github.com/spec/v1"), "{blob}");
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+
+    let wt = worktree(&main, &home, "big");
+    assert_eq!(text(&wt.join("model.bin")), "big file, version one\n");
+    // Changed before any Asqu command runs there, as an AI tool does.
+    fs::write(wt.join("model.bin"), "big file, version two\n").unwrap();
+    let (ok, out) = attempt(&wt, &home, &["save", "-w", "Version two"]);
+    assert!(ok, "{out}");
+    assert!(!wt.join(".asqu").exists(), "the worktree got a history of its own: {out}");
+    let (ok, out) = attempt(&main, &home, &["try", "keep", "big", "--yes"]);
+    assert!(ok, "{out}");
+    assert_eq!(text(&main.join("model.bin")), "big file, version two\n");
+}
+
+/// A stand-in for Git LFS (not installed everywhere), with the same pointer format, set up
+/// in a new git project at `main`.
+#[cfg(unix)]
+fn lfs_stand_in(t: &Path, main: &Path, home: &Path) {
+    let lfs = t.join("lfs-store");
+    fs::create_dir_all(&lfs).unwrap();
+    let clean = t.join("clean.sh");
+    let smudge = t.join("smudge.sh");
+    fs::write(
+        &clean,
+        format!(
+            "#!/bin/sh\nf=\"{0}/in.$$\"\ncat >\"$f\"\noid=$( (sha256sum \"$f\" 2>/dev/null || shasum -a 256 \"$f\") | cut -d' ' -f1)\nsize=$(wc -c <\"$f\" | tr -d ' ')\nmv \"$f\" \"{0}/$oid\"\nprintf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize %s\\n' \"$oid\" \"$size\"\n",
+            lfs.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&smudge, format!("#!/bin/sh\noid=$(sed -n 's/^oid sha256://p')\ncat \"{}/$oid\"\n", lfs.display())).unwrap();
+    for f in [&clean, &smudge] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    run(main, home, "git", &["init", "-q"]);
+    run(main, home, "git", &["config", "filter.lfs.clean", &clean.to_string_lossy()]);
+    run(main, home, "git", &["config", "filter.lfs.smudge", &smudge.to_string_lossy()]);
+    fs::write(main.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+}
+
+// A Git LFS file over the size limit is left out by the main project, so a worktree's Try
+// leaves it out too: it is never read whole or copied into Asqu's history.
+#[cfg(unix)]
+#[test]
+fn a_git_lfs_file_over_the_size_limit_stays_out_of_the_try() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    lfs_stand_in(t.path(), &main, &home);
+    fs::write(main.join("asqu.toml"), "max_file_mb = 1\n").unwrap();
+    fs::write(main.join("model.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    fs::write(main.join("notes.txt"), "notes\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "start"]);
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let stored = |main: &Path| -> u64 {
+        walk(&main.join(".asqu")).iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum()
+    };
+    let before = stored(&main);
+    let wt = worktree(&main, &home, "big");
+    fs::write(wt.join("notes.txt"), "notes, changed\n").unwrap();
+    let (ok, out) = attempt(&wt, &home, &["save", "-w", "Notes"]);
+    assert!(ok, "{out}");
+    assert!(!wt.join(".asqu").exists(), "the worktree got a history of its own: {out}");
+    assert!(stored(&main) < before + 1024 * 1024, "the big file was copied into Asqu's history");
+    let (ok, out) = attempt(&main, &home, &["try", "keep", "big", "--yes"]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("model.bin"), "{out}");
+    assert_eq!(fs::metadata(main.join("model.bin")).unwrap().len(), 2 * 1024 * 1024);
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+// With a Git filter, a worktree file put back to an earlier saved version before Asqu first
+// sees the worktree is a change of the worktree's: it is never taken as the starting point
+// (which would hide it), so the worktree isn't linked and Asqu says so.
+#[test]
+fn a_worktree_put_back_to_an_older_version_is_never_hidden() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    run(&main, &home, "git", &["init", "-q"]);
+    run(&main, &home, "git", &["config", "filter.up.clean", "tr a-z A-Z"]);
+    run(&main, &home, "git", &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    fs::write(main.join(".gitattributes"), "*.txt filter=up\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(main.join("app.txt"), "one\n").unwrap();
+    run(&main, &home, ASQU, &["save", "-w", "Version one"]);
+    fs::write(main.join("app.txt"), "two\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "two"]);
+    run(&main, &home, ASQU, &["save", "-w", "Version two"]);
+    let wt = worktree(&main, &home, "back");
+    fs::write(wt.join("app.txt"), "one\n").unwrap(); // put back, before Asqu sees it
+    let (ok, out) = attempt(&wt, &home, &["save", "-w", "Back to one"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("isn't a Try of that project"), "{out}");
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("No Tries yet"));
+    assert_eq!(text(&main.join("app.txt")), "two\n");
+}
+
+/// Runs `asqu event <kind>` as an AI tool's hook does: the tool's JSON on stdin.
+fn hook(dir: &Path, home: &Path, kind: &str, json: &serde_json::Value, extra: &[(&str, &str)]) -> (bool, std::time::Duration) {
+    use std::io::Write;
+    let started = std::time::Instant::now();
+    let mut c = Command::new(ASQU);
+    c.args(["event", kind, "--ai", "Claude Code"])
+        .current_dir(dir)
+        .env("ASQU_HOME", home)
+        .env("ASQU_AUTO_BACKUP", "0")
+        .env("ASQU_AUTO_UPDATE", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(json.to_string().as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.stdout.is_empty(), "a hook before an edit must print nothing: {}", String::from_utf8_lossy(&o.stdout));
+    (o.status.success(), started.elapsed())
+}
+
+// An AI tool working from the main project edits a file in a new worktree. Its hook before
+// the edit links the worktree while its files are untouched, so even with a Git filter it
+// is a Try, and the edit after is recorded there.
+#[test]
+fn the_hook_before_an_edit_links_a_worktree_while_it_is_untouched() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    run(&main, &home, "git", &["init", "-q"]);
+    run(&main, &home, "git", &["config", "filter.up.clean", "tr a-z A-Z"]);
+    run(&main, &home, "git", &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    fs::write(main.join(".gitattributes"), "*.txt filter=up\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(main.join("app.txt"), "one\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "start"]);
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "agent");
+    let file = wt.join("app.txt");
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": main,
+        "tool_name": "Edit", "tool_input": { "file_path": file }
+    });
+    let (ok, _) = hook(&main, &home, "start", &input, &[]);
+    assert!(ok);
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("agent"), "not linked before the edit");
+    fs::write(&file, "one, changed\n").unwrap();
+    let mut after = input.clone();
+    after["hook_event_name"] = "PostToolUse".into();
+    assert!(hook(&main, &home, "edit", &after, &[]).0);
+    assert!(!wt.join(".asqu").exists());
+    let (ok, out) = attempt(&main, &home, &["try", "keep", "agent", "--yes"]);
+    assert!(ok, "{out}");
+    assert_eq!(text(&main.join("app.txt")), "one, changed\n");
+}
+
+// The hook before an edit always lets the edit go ahead, quickly, even when git never
+// answers or the input makes no sense.
+#[cfg(unix)]
+#[test]
+fn the_hook_before_an_edit_never_holds_the_edit_up() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "stuck");
+    let pipe = main.join(".git/never");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let mut config = fs::read_to_string(main.join(".git/config")).unwrap();
+    config.push_str(&format!("[include]\n\tpath = {}\n", pipe.display()));
+    fs::write(main.join(".git/config"), config).unwrap();
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse", "cwd": main, "tool_input": { "file_path": wt.join("app.txt") }
+    });
+    let (ok, took) = hook(&main, &home, "start", &input, &[]);
+    assert!(ok);
+    assert!(took < std::time::Duration::from_secs(15), "took {took:?}");
+    let (ok, _) = hook(&main, &home, "start", &serde_json::json!("not what a tool sends"), &[]);
+    assert!(ok);
+}
+
+// Hooks an older Asqu set are brought up to date by the next event, with no `asqu setup`.
+#[test]
+fn hooks_an_older_asqu_set_are_brought_up_to_date_by_themselves() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    let old = OLD_CLAUDE_HOOKS;
+    fs::write(main.join(".claude/settings.local.json"), old).unwrap();
+    let status = run(&main, &home, ASQU, &["status"]);
+    assert!(status.contains("on   Claude Code records each request"), "{status}");
+    let input = serde_json::json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": main });
+    assert!(hook(&main, &home, "done", &input, &[]).0);
+    let now = fs::read_to_string(main.join(".claude/settings.local.json")).unwrap();
+    assert!(now.contains("PreToolUse") && now.contains("SessionStart"), "{now}");
+    // Only once: a hook the person then takes out stays out.
+    let mut v: serde_json::Value = serde_json::from_str(&now).unwrap();
+    v["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+    fs::write(main.join(".claude/settings.local.json"), v.to_string()).unwrap();
+    assert!(hook(&main, &home, "done", &input, &[]).0);
+    let again = fs::read_to_string(main.join(".claude/settings.local.json")).unwrap();
+    assert!(!again.contains("PreToolUse"), "a hook the person took out came back: {again}");
+}
+
+/// The three hooks Asqu 0.2.1's `asqu setup` wrote for Claude Code.
+const OLD_CLAUDE_HOOKS: &str = r#"{"hooks":{
+ "UserPromptSubmit":[{"hooks":[{"type":"command","command":"asqu event prompt --ai \"Claude Code\""}]}],
+ "PostToolUse":[{"matcher":"Edit|Write|MultiEdit|NotebookEdit","hooks":[{"type":"command","command":"asqu event edit --ai \"Claude Code\""}]}],
+ "Stop":[{"hooks":[{"type":"command","command":"asqu event done --ai \"Claude Code\""}]}]}}"#;
+
+// The update only adds, and only to hooks left as setup wrote them: a settings file with no
+// Asqu hook, a person's own wrapper, or hooks they partly took out are never changed.
+#[test]
+fn hooks_are_only_ever_added_to_what_setup_wrote() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    let settings = main.join(".claude/settings.local.json");
+    let input = serde_json::json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": main });
+    let wrapper = OLD_CLAUDE_HOOKS.replace(r#"asqu event done --ai \"Claude Code\""#, r#"asqu event done --ai \"Claude Code\" && my-notify"#);
+    let only_stop = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"asqu event done --ai \"Claude Code\""}]}]}}"#;
+    for (what, text) in [
+        ("empty hooks", r#"{"hooks":{}}"#.to_string()),
+        ("an empty list", r#"{"hooks":{"Stop":[]}}"#.to_string()),
+        ("a group with no hooks", r#"{"hooks":{"Stop":[{"hooks":[]}]}}"#.to_string()),
+        ("the person's own wrapper", wrapper),
+        ("only some of Asqu's hooks", only_stop.to_string()),
+    ] {
+        fs::write(&settings, &text).unwrap();
+        assert!(hook(&main, &home, "done", &input, &[]).0);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), text, "{what} was changed");
+    }
+    fs::write(&settings, r#"{"hooks":{}}"#).unwrap();
+    let status = run(&main, &home, ASQU, &["status"]);
+    assert!(status.contains("off  Claude Code records each request"), "{status}");
+}
+
+// A file in a worktree of another project, named in a tool's input, never makes Asqu act
+// there: no history is started and nothing is linked in that project.
+#[test]
+fn a_hook_never_acts_on_another_projects_worktree() {
+    let (t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let other = t.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("b.txt"), "b\n").unwrap();
+    fs::write(other.join(".gitignore"), "wts/\n").unwrap();
+    run(&other, &home, "git", &["init", "-q"]);
+    run(&other, &home, "git", &["add", "."]);
+    run(&other, &home, "git", &["commit", "-qm", "b"]);
+    run(&other, &home, "git", &["worktree", "add", "-q", "wts/w", "-b", "w"]);
+    let file = other.join("wts/w/b.txt");
+    for kind in ["start", "edit"] {
+        let input = serde_json::json!({
+            "hook_event_name": if kind == "start" { "PreToolUse" } else { "PostToolUse" },
+            "session_id": "s1", "cwd": main, "tool_input": { "file_path": file }
+        });
+        assert!(hook(&main, &home, kind, &input, &[]).0);
+    }
+    assert!(!other.join(".asqu").exists(), "a history was started in another project");
+    assert!(!other.join("wts/w/.asqu").exists(), "a history was started in another project's worktree");
+    // Once that project has a history of its own, a hook in this project still leaves it alone.
+    run(&other, &home, ASQU, &["save", "-w", "Its own"]);
+    let input = serde_json::json!({ "hook_event_name": "PreToolUse", "cwd": main, "tool_input": { "file_path": file } });
+    assert!(hook(&main, &home, "start", &input, &[]).0);
+    assert!(run(&other, &home, ASQU, &["try", "list"]).contains("No Tries yet"));
+}
+
+// A tool with no hook before edits: its hook after the edit links the worktree first, so
+// the edit is the Try's (not the main project's).
+#[test]
+fn the_hook_after_an_edit_links_a_new_worktree_first() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "later");
+    let file = wt.join("app.txt");
+    fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+    let input = serde_json::json!({
+        "hook_event_name": "PostToolUse", "session_id": "s1", "cwd": main, "tool_input": { "file_path": file }
+    });
+    assert!(hook(&main, &home, "edit", &input, &[]).0);
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("later"));
+    let (ok, out) = attempt(&main, &home, &["try", "keep", "later", "--yes"]);
+    assert!(ok, "{out}");
+    assert_eq!(text(&main.join("app.txt")), "one\ntwo\nthree\nfour\n");
+}
+
+// A link planted where Asqu might write a settings file's new copy is never written through:
+// the file it points to stays as it was, and the settings file stays a plain file.
+#[cfg(unix)]
+#[test]
+fn updating_hooks_never_writes_through_a_planted_link() {
+    let (t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    let settings = main.join(".claude/settings.local.json");
+    fs::write(&settings, OLD_CLAUDE_HOOKS).unwrap();
+    let victim = t.path().join("victim.txt");
+    fs::write(&victim, "precious").unwrap();
+    std::os::unix::fs::symlink(&victim, main.join(".claude/settings.local.asqu-new")).unwrap();
+    let input = serde_json::json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": main });
+    assert!(hook(&main, &home, "done", &input, &[]).0);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+    assert!(!fs::symlink_metadata(&settings).unwrap().file_type().is_symlink());
+    assert!(fs::read_to_string(&settings).unwrap().contains("PreToolUse"));
+}
+
+// Hooks run from a worktree never rewrite the main project's settings file (the tool there
+// doesn't read it, and the change would show up in the main project).
+#[test]
+fn a_hook_in_a_worktree_leaves_the_main_projects_settings_alone() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    let settings = main.join(".claude/settings.local.json");
+    fs::write(&settings, OLD_CLAUDE_HOOKS).unwrap();
+    let wt = worktree(&main, &home, "side");
+    let input = serde_json::json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": wt });
+    assert!(hook(&wt, &home, "done", &input, &[]).0);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), OLD_CLAUDE_HOOKS);
+}
+
+// A worktree with a history of its own stays a separate project: a hook never links it.
+#[test]
+fn a_hook_leaves_a_worktree_with_its_own_history_alone() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "own");
+    fs::create_dir_all(wt.join(".asqu")).unwrap();
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": main, "tool_input": { "file_path": wt.join("app.txt") }
+    });
+    assert!(hook(&main, &home, "start", &input, &[]).0);
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("No Tries yet"));
+}
+
+// Settings changed by hand after `asqu setup` (a hook taken out) are never changed back.
+#[test]
+fn a_hand_edit_after_setup_is_kept() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    let (ok, out) = attempt_with(&main, &home, &["setup", "--yes", "--no-background", "--ai", "claude-code"]);
+    assert!(ok, "{out}");
+    let settings = main.join(".claude/settings.local.json");
+    let mut v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    v["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+    fs::write(&settings, v.to_string()).unwrap();
+    let input = serde_json::json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": main });
+    assert!(hook(&main, &home, "done", &input, &[]).0);
+    assert!(!fs::read_to_string(&settings).unwrap().contains("PreToolUse"));
+}
+
+// A lone hook for the request text records nothing, so it doesn't count as "on".
+#[test]
+fn only_hooks_that_record_count_as_on() {
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    fs::write(
+        main.join(".claude/settings.local.json"),
+        r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"asqu event prompt --ai \"Claude Code\""}]}]}}"#,
+    )
+    .unwrap();
+    let status = run(&main, &home, ASQU, &["status"]);
+    assert!(status.contains("off  Claude Code records each request"), "{status}");
+}
+
+fn attempt_with(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
+    let o = Command::new(ASQU)
+        .args(args)
+        .current_dir(dir)
+        .env("ASQU_HOME", home)
+        .env("ASQU_NO_SERVICE", "1")
+        .env("ASQU_TEST_NOT_AI", "1")
+        .env_remove("CLAUDECODE")
+        .output()
+        .unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+// Git not answering just now (not found, say) is not taken as "not a Try": the next hook
+// links the worktree. A clear "not a Try" is remembered, so later hooks don't try again.
+#[test]
+fn only_a_clear_not_a_try_is_remembered() {
+    let (t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "later");
+    let empty = t.path().join("no-git");
+    fs::create_dir_all(&empty).unwrap();
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": main, "tool_input": { "file_path": wt.join("app.txt") }
+    });
+    assert!(hook(&main, &home, "start", &input, &[("PATH", empty.to_str().unwrap())]).0);
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("No Tries yet"));
+    let notes = |home: &Path| fs::read_dir(home.join("busy")).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".unlinkable")).count()).unwrap_or(0);
+    assert_eq!(notes(&home), 0, "a git failure was remembered as \"not a Try\"");
+    assert!(hook(&main, &home, "start", &input, &[]).0);
+    assert!(run(&main, &home, ASQU, &["try", "list"]).contains("later"));
+}
+
+#[test]
+fn a_worktree_that_isnt_a_try_is_tried_once() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let main = t.path().join("shop");
+    fs::create_dir_all(&main).unwrap();
+    run(&main, &home, "git", &["init", "-q"]);
+    run(&main, &home, "git", &["config", "filter.up.clean", "tr a-z A-Z"]);
+    run(&main, &home, "git", &["config", "filter.up.smudge", "tr A-Z a-z"]);
+    fs::write(main.join(".gitattributes"), "*.txt filter=up\n").unwrap();
+    fs::write(main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(main.join("app.txt"), "one\n").unwrap();
+    run(&main, &home, "git", &["add", "."]);
+    run(&main, &home, "git", &["commit", "-qm", "start"]);
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    let wt = worktree(&main, &home, "edited");
+    fs::write(wt.join("app.txt"), "one, changed early\n").unwrap();
+    let input = serde_json::json!({
+        "hook_event_name": "PostToolUse", "session_id": "s1", "cwd": main, "tool_input": { "file_path": wt.join("app.txt") }
+    });
+    assert!(hook(&main, &home, "edit", &input, &[]).0);
+    let notes = fs::read_dir(home.join("busy")).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".unlinkable")).count();
+    assert_eq!(notes, 1);
+    assert!(!wt.join(".asqu").exists(), "a hook started a history in the worktree");
+}
+
+// A settings file only its owner may read stays that way when Asqu adds hooks to it.
+#[cfg(unix)]
+#[test]
+fn updating_hooks_keeps_who_may_read_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, home, main) = project();
+    run(&main, &home, ASQU, &["save", "-w", "Start"]);
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    let settings = main.join(".claude/settings.local.json");
+    fs::write(&settings, OLD_CLAUDE_HOOKS).unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+    let input = serde_json::json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": main });
+    assert!(hook(&main, &home, "done", &input, &[]).0);
+    assert!(fs::read_to_string(&settings).unwrap().contains("PreToolUse"));
+    assert_eq!(fs::metadata(&settings).unwrap().permissions().mode() & 0o777, 0o600);
+}

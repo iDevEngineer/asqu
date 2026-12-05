@@ -16,10 +16,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Meta key prefix: a keep has written the combined result into this Try's folder
-/// (value: that result's manifest and the Try's own, as hex).
-const COMBINED: &str = "try_combined:";
-
 #[derive(Debug, Clone)]
 pub struct TryInfo {
     pub name: String,
@@ -324,6 +320,9 @@ impl Store {
         self.is_worktree_try(name)
             && crate::helper::saves(self.root())
             && self.try_status(name).as_deref() == Some("open")
+            // A keep stopped on the way: the next `asqu save` or AI hook there puts the
+            // Try's own files back; until then the helper leaves it alone.
+            && self.combined_note(name).is_none()
     }
 
     /// Is this Try a Git worktree whose folder is there? The helper saves only those (a Try
@@ -366,22 +365,49 @@ impl Store {
     /// Notes that the Try's folder is about to hold `merged` (the combined result a keep
     /// checks) in place of its own `theirs`, until the keep puts them back or is done. If
     /// the keep stops on the way (an error, Ctrl+C, killed), the next save puts them back.
+    ///
+    /// The note is kept in the person's own Asqu folder, beside the Try's lock, never in the
+    /// project: a program that can write inside the project can't make one up and so get a
+    /// later save to write files.
     fn note_combined(&self, name: &str, merged: &Manifest, theirs: &Manifest) -> Result<()> {
         let m = self.put_blob_near(&self.conn, &Store::encode_manifest(merged), None)?;
         let t = self.put_blob_near(&self.conn, &Store::encode_manifest(theirs), None)?;
-        self.set_meta(&format!("{COMBINED}{name}"), &format!("{}:{}", hash::hex(&m), hash::hex(&t)))
+        let path = self.combined_note_path(name).context("can't find your own Asqu folder")?;
+        fs::create_dir_all(path.parent().context("no folder for the note")?)?;
+        fs::write(&path, format!("{}:{}", hash::hex(&m), hash::hex(&t)))?;
+        Ok(())
+    }
+
+    fn combined_note_path(&self, name: &str) -> Option<PathBuf> {
+        self.busy_lock_path(name).map(|p| p.with_extension("stopped-keep"))
+    }
+
+    /// The note a keep that stopped on the way left for this Try, if any.
+    pub fn combined_note(&self, name: &str) -> Option<String> {
+        let path = self.combined_note_path(name)?;
+        let v = fs::read_to_string(path).ok()?;
+        let v = v.trim();
+        (v.len() <= 200).then(|| v.to_string())
+    }
+
+    /// Every stopped keep's note for this project's Tries (for the tidy).
+    pub(crate) fn combined_notes(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM tries")?;
+        let names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(names.iter().filter_map(|n| self.combined_note(n)).collect())
     }
 
     fn clear_combined(&self, name: &str) {
-        let _ = self.conn.execute("DELETE FROM meta WHERE key = ?1", [format!("{COMBINED}{name}")]);
+        if let Some(p) = self.combined_note_path(name) {
+            let _ = fs::remove_file(p);
+        }
     }
 
     /// A keep that stopped on the way left the combined result in the Try's folder: its own
     /// files go back (only those still exactly as the keep wrote them) before it is saved.
     /// Never by the background helper: it only reads.
     fn put_back_after_a_stopped_keep(&self, name: &str) -> Result<()> {
-        let key = format!("{COMBINED}{name}");
-        let Some(v) = self.meta(&key)? else { return Ok(()) };
+        let Some(v) = self.combined_note(name) else { return Ok(()) };
         // Under the Try's lock, so a keep starting meanwhile is never written over.
         let Ok(_lock) = self.hold_busy(name) else { return Ok(()) };
         if self.try_status(name).as_deref() == Some("open") && self.folder_ok(&self.try_row(name)?) {
@@ -395,7 +421,9 @@ impl Store {
             }
         }
         // Only this note: a keep started since has a note of its own.
-        let _ = self.conn.execute("DELETE FROM meta WHERE key = ?1 AND value = ?2", [&key, &v]);
+        if self.combined_note(name).as_deref() == Some(v.as_str()) {
+            self.clear_combined(name);
+        }
         Ok(())
     }
 
@@ -524,19 +552,47 @@ impl Store {
             Ok(())
         };
         for f in listed {
-            let matches = |d: &[u8]| d.len() as u64 <= f.size.saturating_mul(2) + 2 && crate::worktree::has_git_id(d, &f.id);
+            let matches = |d: &[u8]| {
+                (d.len() as u64 <= f.size.saturating_mul(2) + 2 && crate::worktree::has_git_id(d, &f.id))
+                    || (f.size < 1024 && crate::worktree::is_lfs_pointer_for(d, &f.id))
+            };
             let main_copy = head.get(&f.path).and_then(|r| self.get_blob(&r.hash).ok());
             let mut found: Option<Vec<u8>> = main_copy.clone().filter(|d| matches(d));
-            if found.is_none() {
-                found = match folder.read(&f.path) {
-                    Ok(Some((d, _))) => Some(d).filter(|d| matches(d)),
-                    Ok(None) => None,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) if crate::store::is_escape(&e) => {
-                        return Err(e).context("reading the worktree"); // led outside it
+            // Over the size limit and left out by the main project (a Git LFS file, say):
+            // left out of the Try too, without reading it.
+            if found.is_none() && !head.contains_key(&f.path) {
+                if let Ok(m) = folder.stat(&f.path) {
+                    if cfg.too_big(&f.path, m.len()) {
+                        continue;
                     }
-                    Err(_) => None,
-                };
+                }
+            }
+            // The worktree's own copy, read through its opened folder (so from inside it),
+            // only when the main project's copy didn't already match.
+            let wt_copy: Option<Vec<u8>> = if found.is_some() { None } else { match folder.read(&f.path) {
+                Ok(Some((d, _))) => Some(d),
+                Ok(None) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) if crate::store::is_escape(&e) => {
+                    return Err(e).context("reading the worktree"); // led outside it
+                }
+                Err(_) => None,
+            } };
+            if found.is_none() {
+                found = wt_copy.clone().filter(|d| matches(d));
+            }
+            if found.is_none() {
+                // Git keeps some files differently from how they sit in folders (clean/smudge
+                // filters other than Git LFS), so no copy matches git's id. When the
+                // worktree's copy is exactly the main project's current saved copy, the
+                // worktree hasn't changed that file: that copy is its starting point. Only
+                // the current copy: an older one could be a change the worktree made (put
+                // back to an earlier version), which must still show as the Try's work.
+                if let (Some(w), Some(main)) = (&wt_copy, &main_copy) {
+                    if w == main || crate::worktree::same_but_line_endings(main, w) {
+                        found = Some(main.clone());
+                    }
+                }
             }
             if found.is_none() {
                 if older.is_empty() {
@@ -554,9 +610,22 @@ impl Store {
                     .filter_map(|r| self.get_blob(&r.hash).ok())
                     .find(|d| matches(d));
             }
+            if let Some(d) = &found {
+                if cfg.too_big(&f.path, d.len() as u64) && !head.contains_key(&f.path) {
+                    // Over the size limit (a Git LFS file, say), and the main project leaves
+                    // it out too: so does the Try.
+                    continue;
+                }
+            }
             let Some(mut data) = found else {
-                // Nothing inside the project is that file: the starting point can't be
-                // confirmed, so the worktree isn't linked.
+                // Nothing inside the project is that file as it was at the starting point,
+                // so the worktree isn't linked: it stays a project of its own (its work is
+                // still recorded there). Said once, in plain words.
+                let shown: String = f.path.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+                eprintln!(
+                    "Asqu couldn't confirm where this Git worktree started ({shown} doesn't match the copy Asqu saved in {}), so it isn't a Try of that project: its work is recorded in this folder on its own. To have new worktrees join as Tries, let Asqu see them before their files change (Asqu's AI hooks do this).",
+                    self.root().display()
+                );
                 return Ok(None);
             };
             // Kept the way the main project has the file (line endings), as the Try's own
@@ -856,12 +925,12 @@ impl Store {
         if by_helper && busy {
             return Err(crate::watch::TryLater.into());
         }
-        if by_helper && self.meta(&format!("{COMBINED}{name}"))?.is_some() {
+        if by_helper && self.combined_note(name).is_some() {
             // A keep stopped on the way. The helper only reads, so it leaves the put-back
             // (and this save) to the next `asqu save` or AI hook there.
             return Ok(Changes::default());
         }
-        if !busy {
+        if !busy && !by_helper {
             self.put_back_after_a_stopped_keep(name)?;
         }
         if found.path.is_some() {
@@ -1251,9 +1320,10 @@ impl Store {
     fn mark_kept(&mut self, name: &str, seq: Option<i64>, in_folder: &Manifest) -> Result<()> {
         let row = self.try_row(name)?;
         let _ = self.conn.execute(
-            "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
-            params![format!("try_intent:{name}"), format!("try_reopened:{name}"), format!("{COMBINED}{name}")],
+            "DELETE FROM meta WHERE key IN (?1, ?2)",
+            params![format!("try_intent:{name}"), format!("try_reopened:{name}")],
         );
+        self.clear_combined(name);
         self.conn
             .execute(
                 "UPDATE tries SET status = 'kept', kept_seq = ?1, closed = ?2 WHERE name = ?3",

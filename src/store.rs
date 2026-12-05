@@ -246,6 +246,27 @@ impl Store {
         Some(why)
     }
 
+    /// Links the Git worktree at `top` as a Try of `main`, only when `main` already has a
+    /// history of its own. Never starts a history and never saves anywhere else: `None`
+    /// when it isn't (or can't be) a Try.
+    pub fn link_only(main: &Path, top: &Path) -> Link {
+        if !main.join(DIR).join("store.db").is_file() {
+            return Link::Unknown;
+        }
+        let Ok(top) = top.canonicalize() else { return Link::Unknown };
+        let Ok(mut store) = Self::open_at(main) else { return Link::Unknown };
+        if matches!(store.worktree_try(&top), Ok(Some(_))) {
+            return Link::Linked;
+        }
+        // Git not there, or too slow, just now: not an answer about the worktree.
+        let Ok(commit) = crate::worktree::base_commit(&top, main) else { return Link::Unknown };
+        match store.link_worktree(&top, &commit) {
+            Ok(Some(_)) => Link::Linked,
+            Ok(None) => Link::NotATry,
+            Err(_) => Link::Unknown,
+        }
+    }
+
     /// Opens the main project's store for a confirmed worktree, linking the worktree as a
     /// Try the first time. `None` when it can't be a Try (the worktree is then a project of
     /// its own): nothing is created in that case. A link that fails part-way is an error,
@@ -1915,16 +1936,37 @@ fn refuse_planted_links(dir: &Path) -> Result<()> {
 /// Writes a file inside `.asqu` without ever following a link planted at its name: the
 /// data goes into a brand-new temporary file, which then replaces whatever is at `path`
 /// (renaming replaces a link itself, never what it points to).
+/// What linking a worktree as a Try came to.
+pub enum Link {
+    Linked,
+    /// Its starting point can't be confirmed from files inside the project.
+    NotATry,
+    /// No answer just now (git missing or slow, the history busy): try again later.
+    Unknown,
+}
+
 pub(crate) fn write_file_safely(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut r = [0u8; 8];
     getrandom::getrandom(&mut r).map_err(|e| anyhow::anyhow!("{e}"))?;
     let tmp = path.with_file_name(format!(".asqu-write-{}.tmp", hash::hex(&r)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    f.write_all(data)?;
-    drop(f);
-    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    let written = (|| -> Result<()> {
+        f.write_all(data)?;
+        // A file replaced keeps who may read it (a settings file only its owner may read, say).
+        if let Ok(old) = fs::symlink_metadata(path) {
+            if old.file_type().is_file() {
+                f.set_permissions(old.permissions())?;
+            }
+        }
+        drop(f);
+        fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn remove_file(dir: &Path, rel: &str) -> Result<()> {

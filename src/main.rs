@@ -16,7 +16,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show what changed since the last save
+    /// Show what changed since the last save, and whether Asqu is saving this project by itself
     Status,
     /// Save everything that changed as one Timeline entry
     Save {
@@ -38,7 +38,7 @@ enum Command {
     /// Switch on everything that records this project (asks first): the note for AI tools,
     /// their hooks, and saving other changes by itself from login
     Setup {
-        /// Don't ask, just do it
+        /// Don't ask, just do it (only the person: an AI tool is refused even with this)
         #[arg(long)]
         yes: bool,
         /// Don't add this project to the background helper that saves it from login
@@ -143,7 +143,8 @@ enum Command {
         port: u16,
     },
     /// Tries: separate attempts you (or any AI) can keep or toss. A Git worktree of the
-    /// project (an AI tool's own working folder, say) is a Try by itself
+    /// project (an AI tool's own working folder, say) becomes a Try the first time Asqu
+    /// runs there
     Try {
         #[command(subcommand)]
         cmd: TryCmd,
@@ -353,7 +354,7 @@ enum TryCmd {
         /// Approve a high-risk change
         #[arg(long)]
         yes: bool,
-        /// Skip the Check
+        /// Skip the Check (asks the person when the project has one)
         #[arg(long)]
         no_check: bool,
         /// Where both sides changed a file differently, use the Try's version
@@ -662,7 +663,7 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
     let cwd = std::env::current_dir()?;
     if store.try_for_path(&cwd).is_some() {
         println!(
-            "This folder is a Try of the project in {}: setup applies to that project (and the background helper saves its Tries too).",
+            "This folder is a Try of the project in {}: setup applies to that project (and the background helper saves its open worktree Tries too).",
             root.display()
         );
     }
@@ -849,6 +850,10 @@ fn worktree_recording_line(store: &Store, name: &str) -> String {
     } else if !store.is_worktree_try(name) {
         "Recording: edits in this folder are saved when an AI tool with Asqu's hooks finishes a request, or when \
          someone runs `asqu save` here. The background helper saves only the main project and its Git worktrees."
+            .into()
+    } else if store.combined_note(name).is_some() {
+        "Recording: a keep of this Try stopped on the way. Run `asqu save` here (or let an AI hook do it) to put the \
+         Try's own files back; after that the background helper saves it by itself again."
             .into()
     } else if status == "kept" || status == "tossed" {
         format!(
@@ -1744,6 +1749,18 @@ fn main() -> Result<()> {
         let mut input = String::new();
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+        }
+        if kind.or_else(|| asqu::event::kind_in(&input)) == Some(asqu::event::Kind::Start) {
+            // Runs just before an AI's edit: it must never hold the edit up for long, and it
+            // always lets it go ahead (whatever happens here, the answer is success).
+            let (ai, actor) = (ai.map(str::to_string), actor());
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = asqu::event::handle(kind, ai.as_deref(), &input, &actor);
+                let _ = done.send(());
+            });
+            let _ = finished.recv_timeout(asqu::event::START_LIMIT);
+            return Ok(());
         }
         if let Err(e) = asqu::event::handle(kind, ai, &input, &actor()) {
             eprintln!("asqu: {e:#}");

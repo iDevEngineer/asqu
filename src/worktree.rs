@@ -447,6 +447,17 @@ pub fn has_git_id(data: &[u8], id: &str) -> bool {
     git_blob_id(&plain, id.len()).as_deref() == Some(id)
 }
 
+/// Is git's id `id` the Git LFS pointer for `data`? Git LFS keeps a short standard
+/// "pointer" in git in place of a large file's contents. The pointer is rebuilt here from
+/// `data` itself (its SHA-256 and size), so nothing git hands over is used and no command
+/// a project's settings name is run.
+pub fn is_lfs_pointer_for(data: &[u8], id: &str) -> bool {
+    use sha2::Digest;
+    let oid: String = sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", data.len());
+    git_blob_id(pointer.as_bytes(), id.len()).as_deref() == Some(id)
+}
+
 /// Git's id for a file's contents: SHA-1 (40 hex digits) or SHA-256 (64) of
 /// "blob <size>\0" and the contents.
 fn git_blob_id(data: &[u8], len: usize) -> Option<String> {
