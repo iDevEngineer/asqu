@@ -147,6 +147,26 @@ fn the_check_must_pass_before_keeping() {
 }
 
 #[test]
+fn a_failed_check_gives_the_try_its_own_files_back() {
+    let (dir, mut store) = setup();
+    fs::write(dir.path().join("asqu.toml"), format!("check = {CHECK:?}\n")).unwrap();
+    store.save(&Why::default()).unwrap();
+    let t = store.start_try("bad", "", "t").unwrap();
+    fs::write(t.join("app.js"), "BROKEN\n").unwrap();
+    // The main project moves on meanwhile.
+    fs::write(dir.path().join("other.txt"), "main only\n").unwrap();
+    store.save(&Why::default()).unwrap();
+
+    let allow = KeepOptions { trust_check: true, ..Default::default() };
+    assert!(matches!(store.keep_try("bad", allow, "t").unwrap(), KeepOutcome::CheckFailed { .. }));
+    // The check ran on the combined result; nothing was kept, so the Try gets its own back.
+    assert!(!t.join("other.txt").exists(), "the main project's files must not be left in the Try");
+    assert_eq!(read(&t.join("app.js")), "BROKEN\n");
+    let c = store.save_try("bad", &Why::default()).unwrap();
+    assert!(!c.added.iter().any(|p| p == "other.txt"), "the main project's file counted as the Try's work: {c:?}");
+}
+
+#[test]
 fn tossing_leaves_the_project_alone() {
     let (dir, mut store) = setup();
     let t = store.start_try("idea", "", "t").unwrap();

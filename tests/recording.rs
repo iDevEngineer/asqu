@@ -159,7 +159,14 @@ fn watcher_saves_after_files_settle() {
         })
     });
 
-    std::thread::sleep(Duration::from_millis(500)); // let the watcher start
+    // Let the watcher start: it writes its marker once it is listening (a fixed wait was
+    // too short when the whole test suite runs at once).
+    let started = Instant::now() + Duration::from_secs(10);
+    while !root.join(".asqu/watching").is_file() {
+        assert!(Instant::now() < started, "watcher never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
     fs::write(root.join("new.txt"), "hello").unwrap();
 
     let reader = Store::open_or_create(&root).unwrap();

@@ -49,12 +49,24 @@
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
         $exe = Join-Path $dest 'asqu.exe'
         if (Test-Path $exe) {
-            # A running asqu.exe can't be overwritten, but it can be moved aside.
-            $old = Join-Path $dest 'asqu.old.exe'
-            Remove-Item -Force -ErrorAction SilentlyContinue $old
+            # A running asqu.exe can't be overwritten, but it can be moved aside: under a new
+            # name each time, as an earlier old copy may still be running (the background helper).
+            Get-ChildItem -Path $dest -Filter 'asqu.old*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            $old = Join-Path $dest ('asqu.old-' + [guid]::NewGuid().ToString('N') + '.exe')
             Move-Item -Force $exe $old
         }
         Move-Item -Force $new $exe
+        # The windowless starter for the background helper (`asqu setup`), if the build has one.
+        $newHelper = Join-Path $tmp 'x\asqu-helper.exe'
+        if (Test-Path $newHelper) {
+            $helper = Join-Path $dest 'asqu-helper.exe'
+            if (Test-Path $helper) {
+                Get-ChildItem -Path $dest -Filter 'asqu-helper.old*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                $oldHelper = Join-Path $dest ('asqu-helper.old-' + [guid]::NewGuid().ToString('N') + '.exe')
+                Move-Item -Force $helper $oldHelper
+            }
+            Move-Item -Force $newHelper $helper
+        }
         $version = & $exe --version
         Write-Host "Installed $version to $exe"
         Write-Host "Asqu is free to use under its licence: https://asqu.dev/license"
@@ -70,7 +82,7 @@
         Write-Host ""
         Write-Host "Next steps:"
         Write-Host "  1. Go to a project folder:   cd path\to\your\project"
-        Write-Host "  2. If you use AI tools:      asqu setup"
+        Write-Host "  2. In each project:          asqu setup   (saves it by itself, and records your AI tools' requests)"
         Write-Host "  3. See your history:         asqu open"
     }
     catch {

@@ -282,6 +282,7 @@ fn asqu_as(dir: &Path, home: &Path, settings: &Path, person: bool, args: &[&str]
         .env("ASQU_HOME", settings)
         .env("ASQU_AUTO_UPDATE", "0")
         .env("ASQU_AUTO_BACKUP", "0")
+        .env("ASQU_TEST_NOT_AI", "1")
         .stdin(std::process::Stdio::null());
     if person {
         cmd.env("ASQU_TEST_PERSON", "1");

@@ -57,8 +57,9 @@ printf 'body { color: black; }\n' > style.css
 pause
 
 bold "1. Saving: no setup, no 'init'"
-say "The first Asqu command in a folder creates its history silently. Save by hand like this,"
-say "or let it happen automatically (asqu watch, your AI tool's hooks via asqu setup, or asqu run)."
+say "The first save in a folder starts its history, and says what isn't yet saved by itself. Save by"
+say "hand like this, or let it happen automatically (asqu setup: a helper from login plus your AI"
+say "tools' hooks; or asqu watch, or asqu run)."
 run "asqu save -w 'Start the shop website'"
 pause
 

@@ -293,6 +293,170 @@ impl Store {
         row
     }
 
+    /// The folders of open Tries that are Git worktrees, confirmed and still there, for the
+    /// background helper to save as well. Read through link-proof folder handles when saved.
+    pub fn worktree_try_folders(&self) -> Vec<PathBuf> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT name FROM tries WHERE status = 'open' AND path IS NOT NULL ORDER BY name")
+        else {
+            return Vec::new();
+        };
+        let names: Vec<String> = stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+        names
+            .into_iter()
+            .filter_map(|n| self.try_row(&n).ok())
+            .filter(|row| self.folder_ok(row))
+            .filter_map(|row| row.path.clone())
+            .collect()
+    }
+
+    /// A Try's state ("open", "kept" or "tossed"), if there is such a Try.
+    pub fn try_status(&self, name: &str) -> Option<String> {
+        self.try_row(name).ok().map(|r| r.status)
+    }
+
+    /// Is the background helper saving this Try's folder by itself? Only while it is saving
+    /// the main project and the Try is open: it never opens a kept or tossed Try again.
+    pub fn helper_saves_try(&self, name: &str) -> bool {
+        self.is_worktree_try(name)
+            && crate::helper::saves(self.root())
+            && self.try_status(name).as_deref() == Some("open")
+            // A keep stopped on the way: the next `asqu save` or AI hook there puts the
+            // Try's own files back; until then the helper leaves it alone.
+            && self.combined_note(name).is_none()
+    }
+
+    /// Is this Try a Git worktree whose folder is there? The helper saves only those (a Try
+    /// in Asqu's own folder is saved by AI hooks and `asqu save`).
+    pub fn is_worktree_try(&self, name: &str) -> bool {
+        self.try_row(name).is_ok_and(|r| r.path.is_some() && self.folder_ok(&r))
+    }
+
+    /// The lock `asqu try keep` and `asqu try update` hold while they write into a Try's
+    /// folder, in the person's own Asqu folder (never inside a project).
+    fn busy_lock_path(&self, name: &str) -> Option<PathBuf> {
+        let key = hash::hex(&hash::of(format!("{}\0{name}", self.root().display()).as_bytes()));
+        crate::sign::home().map(|h| h.join("busy").join(format!("{key}.lock")))
+    }
+
+    /// Marks a Try as being written into until the returned lock is dropped. A system file
+    /// lock: it is freed however the command stops (done, failed, Ctrl+C or killed), so the
+    /// helper is never kept away by a note left behind.
+    fn hold_busy(&self, name: &str) -> Result<fs::File> {
+        let path = self.busy_lock_path(name).context("can't find your own Asqu folder")?;
+        fs::create_dir_all(path.parent().context("no folder for the lock")?)?;
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+        let mut tries = 0;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                // Only just let go of (see `refuse_if_busy`): wait up to about a second.
+                Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("another keep or update of Try \"{name}\" is running; wait for it to finish, then try again")
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e).context("couldn't take the Try's lock"),
+            }
+        }
+    }
+
+    /// Notes that the Try's folder is about to hold `merged` (the combined result a keep
+    /// checks) in place of its own `theirs`, until the keep puts them back or is done. If
+    /// the keep stops on the way (an error, Ctrl+C, killed), the next save puts them back.
+    ///
+    /// The note is kept in the person's own Asqu folder, beside the Try's lock, never in the
+    /// project: a program that can write inside the project can't make one up and so get a
+    /// later save to write files.
+    fn note_combined(&self, name: &str, merged: &Manifest, theirs: &Manifest) -> Result<()> {
+        let m = self.put_blob_near(&self.conn, &Store::encode_manifest(merged), None)?;
+        let t = self.put_blob_near(&self.conn, &Store::encode_manifest(theirs), None)?;
+        let path = self.combined_note_path(name).context("can't find your own Asqu folder")?;
+        fs::create_dir_all(path.parent().context("no folder for the note")?)?;
+        fs::write(&path, format!("{}:{}", hash::hex(&m), hash::hex(&t)))?;
+        Ok(())
+    }
+
+    fn combined_note_path(&self, name: &str) -> Option<PathBuf> {
+        self.busy_lock_path(name).map(|p| p.with_extension("stopped-keep"))
+    }
+
+    /// The note a keep that stopped on the way left for this Try, if any.
+    pub fn combined_note(&self, name: &str) -> Option<String> {
+        let path = self.combined_note_path(name)?;
+        let v = fs::read_to_string(path).ok()?;
+        let v = v.trim();
+        (v.len() <= 200).then(|| v.to_string())
+    }
+
+    /// Every stopped keep's note for this project's Tries (for the tidy).
+    pub(crate) fn combined_notes(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM tries")?;
+        let names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(names.iter().filter_map(|n| self.combined_note(n)).collect())
+    }
+
+    fn clear_combined(&self, name: &str) {
+        if let Some(p) = self.combined_note_path(name) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// A keep that stopped on the way left the combined result in the Try's folder: its own
+    /// files go back (only those still exactly as the keep wrote them) before it is saved.
+    /// Never by the background helper: it only reads.
+    fn put_back_after_a_stopped_keep(&self, name: &str) -> Result<()> {
+        let Some(v) = self.combined_note(name) else { return Ok(()) };
+        // Under the Try's lock, so a keep starting meanwhile is never written over.
+        let Ok(_lock) = self.hold_busy(name) else { return Ok(()) };
+        if self.try_status(name).as_deref() == Some("open") && self.folder_ok(&self.try_row(name)?) {
+            let lists = v.split_once(':').and_then(|(m, t)| Some((crate::tidy::hex_hash(m)?, crate::tidy::hex_hash(t)?)));
+            match lists.map(|(m, t)| Ok::<_, anyhow::Error>((self.manifest_from_hash(&m)?, self.manifest_from_hash(&t)?))) {
+                Some(Ok((merged, theirs))) => self.put_back_try_files(name, &merged, &theirs)?,
+                _ => eprintln!(
+                    "asqu: a keep of Try \"{name}\" stopped on the way, and Asqu no longer knows exactly what it wrote \
+                     into the Try's folder. Look over the folder before keeping it."
+                ),
+            }
+        }
+        // Only this note: a keep started since has a note of its own.
+        if self.combined_note(name).as_deref() == Some(v.as_str()) {
+            self.clear_combined(name);
+        }
+        Ok(())
+    }
+
+    /// Stops a keep or update of a Try another one is already working on, before it records anything.
+    fn refuse_if_busy(&self, name: &str) -> Result<()> {
+        // A keep that has only just finished can leave its lock held for a moment (by a
+        // program it was starting), so wait up to about a second before saying no.
+        for _ in 0..20 {
+            if !self.is_busy(name) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if self.is_busy(name) {
+            bail!("another keep or update of Try \"{name}\" is running; wait for it to finish, then try again");
+        }
+        Ok(())
+    }
+
+    /// Is a keep or update writing into this Try's folder right now?
+    fn is_busy(&self, name: &str) -> bool {
+        let Some(path) = self.busy_lock_path(name) else { return false };
+        let Ok(f) = fs::OpenOptions::new().write(true).open(&path) else { return false };
+        match f.try_lock() {
+            Ok(()) => {
+                let _ = f.unlock();
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Open Tries by name, and whether each one's folder is missing. Reads no files.
     pub fn open_tries(&self) -> Result<Vec<(String, bool)>> {
         let mut stmt = self.conn.prepare("SELECT name FROM tries WHERE status = 'open' ORDER BY name")?;
@@ -347,10 +511,17 @@ impl Store {
     }
 
     /// Links a confirmed git worktree as a Try of this project, starting from `commit`
-    /// (see `worktree::base_commit`). Nothing in the worktree is changed.
-    pub(crate) fn link_worktree(&mut self, top: &Path, commit: &str) -> Result<String> {
+    /// (see `worktree::base_commit`). Nothing in the worktree is changed. `None` when the
+    /// starting point can't be confirmed from files inside the project (the worktree then
+    /// stays a project of its own; nothing is created).
+    ///
+    /// Git only says which files the starting point has and their ids. Each file's
+    /// contents come from a copy inside the project (the worktree's file read through its
+    /// opened folder, or the main project's saved versions), used only when it matches
+    /// git's id: what git itself hands over could come from another repository.
+    pub(crate) fn link_worktree(&mut self, top: &Path, commit: &str) -> Result<Option<String>> {
         if let Some(name) = self.worktree_try(top)? {
-            return Ok(name);
+            return Ok(Some(name));
         }
         // A project used for the first time through a worktree: start its history now.
         if self.head_seq()?.is_none() {
@@ -358,46 +529,121 @@ impl Store {
         }
         let cfg = config::load(self.root())?;
         let head = self.head_manifest()?;
+        let listed = crate::worktree::list_commit(top, commit, |rel, size| !cfg.too_big(rel, size) || head.contains_key(rel))?;
+        let folder = self.open_top(top)?;
+        // Earlier saved versions of the main project, newest first (read only if needed).
+        let head_seq = self.head_seq()?.unwrap_or(0);
+        let mut older: Vec<Manifest> = Vec::new();
+        const LOOK_BACK: i64 = 200;
+
         // The starting point's files, stored in batches so other saves never wait long.
         let mut base = Manifest::new();
-        let mut batch: Vec<crate::worktree::BaseFile> = Vec::new();
+        let mut batch: Vec<(String, bool, Vec<u8>)> = Vec::new();
         let mut batch_bytes = 0usize;
         const BATCH_BYTES: usize = 32 * 1024 * 1024;
-        let store_batch = |store: &Store, batch: &mut Vec<crate::worktree::BaseFile>, base: &mut Manifest| -> Result<()> {
+        let store_batch = |store: &Store, batch: &mut Vec<(String, bool, Vec<u8>)>, base: &mut Manifest| -> Result<()> {
             let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
-            for f in batch.drain(..) {
-                let h = store.put_blob_near(&tx, &f.data, head.get(&f.path).map(|r| &r.hash))?;
+            for (path, exec, data) in batch.drain(..) {
+                let h = store.put_blob_near(&tx, &data, head.get(&path).map(|r| &r.hash))?;
                 // Windows keeps no "can be run" mark, so nothing there ever has one.
-                base.insert(f.path, FileRef { hash: h, exec: f.exec && cfg!(unix) });
+                base.insert(path, FileRef { hash: h, exec: exec && cfg!(unix) });
             }
             tx.commit()?;
             Ok(())
         };
-        crate::worktree::read_commit(
-            top,
-            commit,
-            |rel, size| !cfg.too_big(rel, size) || head.contains_key(rel),
-            |mut f| {
-                // Git may store one kind of line ending and write the other into folders
-                // (its usual setting on Windows). The starting point is kept the way the
-                // main project has the file, and the Try's files are read the same way
-                // (see `snapshot_try`), so only real changes ever show on either side.
-                if let Some(main) = head.get(&f.path).and_then(|r| self.get_blob(&r.hash).ok()) {
-                    if crate::worktree::same_but_line_endings(&main, &f.data) {
-                        f.data = main;
-                    } else if let Some(converted) = crate::worktree::in_line_endings_of(&f.data, &main) {
-                        f.data = converted;
+        for f in listed {
+            let matches = |d: &[u8]| {
+                (d.len() as u64 <= f.size.saturating_mul(2) + 2 && crate::worktree::has_git_id(d, &f.id))
+                    || (f.size < 1024 && crate::worktree::is_lfs_pointer_for(d, &f.id))
+            };
+            let main_copy = head.get(&f.path).and_then(|r| self.get_blob(&r.hash).ok());
+            let mut found: Option<Vec<u8>> = main_copy.clone().filter(|d| matches(d));
+            // Over the size limit and left out by the main project (a Git LFS file, say):
+            // left out of the Try too, without reading it.
+            if found.is_none() && !head.contains_key(&f.path) {
+                if let Ok(m) = folder.stat(&f.path) {
+                    if cfg.too_big(&f.path, m.len()) {
+                        continue;
                     }
                 }
-                batch_bytes += f.data.len();
-                batch.push(f);
-                if batch_bytes > BATCH_BYTES {
-                    batch_bytes = 0;
-                    store_batch(self, &mut batch, &mut base)?;
+            }
+            // The worktree's own copy, read through its opened folder (so from inside it),
+            // only when the main project's copy didn't already match.
+            let wt_copy: Option<Vec<u8>> = if found.is_some() { None } else { match folder.read(&f.path) {
+                Ok(Some((d, _))) => Some(d),
+                Ok(None) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) if crate::store::is_escape(&e) => {
+                    return Err(e).context("reading the worktree"); // led outside it
                 }
-                Ok(())
-            },
-        )?;
+                Err(_) => None,
+            } };
+            if found.is_none() {
+                found = wt_copy.clone().filter(|d| matches(d));
+            }
+            if found.is_none() {
+                // Git keeps some files differently from how they sit in folders (clean/smudge
+                // filters other than Git LFS), so no copy matches git's id. When the
+                // worktree's copy is exactly the main project's current saved copy, the
+                // worktree hasn't changed that file: that copy is its starting point. Only
+                // the current copy: an older one could be a change the worktree made (put
+                // back to an earlier version), which must still show as the Try's work.
+                if let (Some(w), Some(main)) = (&wt_copy, &main_copy) {
+                    if w == main || crate::worktree::same_but_line_endings(main, w) {
+                        found = Some(main.clone());
+                    }
+                }
+            }
+            if found.is_none() {
+                if older.is_empty() {
+                    for seq in (head_seq.saturating_sub(LOOK_BACK).max(1)..head_seq).rev() {
+                        if let Ok(m) = self.manifest_at(seq) {
+                            older.push(m);
+                        }
+                    }
+                }
+                let mut seen = std::collections::HashSet::new();
+                found = older
+                    .iter()
+                    .filter_map(|m| m.get(&f.path))
+                    .filter(|r| seen.insert(r.hash))
+                    .filter_map(|r| self.get_blob(&r.hash).ok())
+                    .find(|d| matches(d));
+            }
+            if let Some(d) = &found {
+                if cfg.too_big(&f.path, d.len() as u64) && !head.contains_key(&f.path) {
+                    // Over the size limit (a Git LFS file, say), and the main project leaves
+                    // it out too: so does the Try.
+                    continue;
+                }
+            }
+            let Some(mut data) = found else {
+                // Nothing inside the project is that file as it was at the starting point,
+                // so the worktree isn't linked: it stays a project of its own (its work is
+                // still recorded there). Said once, in plain words.
+                let shown: String = f.path.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+                eprintln!(
+                    "Asqu couldn't confirm where this Git worktree started ({shown} doesn't match the copy Asqu saved in {}), so it isn't a Try of that project: its work is recorded in this folder on its own. To have new worktrees join as Tries, let Asqu see them before their files change (Asqu's AI hooks do this).",
+                    self.root().display()
+                );
+                return Ok(None);
+            };
+            // Kept the way the main project has the file (line endings), as the Try's own
+            // files are read (see `snapshot_try`), so only real changes ever show.
+            if let Some(main) = main_copy {
+                if crate::worktree::same_but_line_endings(&main, &data) {
+                    data = main;
+                } else if let Some(converted) = crate::worktree::in_line_endings_of(&data, &main) {
+                    data = converted;
+                }
+            }
+            batch_bytes += data.len();
+            batch.push((f.path, f.exec, data));
+            if batch_bytes > BATCH_BYTES {
+                batch_bytes = 0;
+                store_batch(self, &mut batch, &mut base)?;
+            }
+        }
         store_batch(self, &mut batch, &mut base)?;
 
         let id = crate::worktree::identity(top).context("this folder is no longer a Git worktree of the project")?;
@@ -407,7 +653,7 @@ impl Store {
             tx.query_row("SELECT name FROM tries WHERE wt_id = ?1", [&id], |r| r.get(0)).optional()?;
         if let Some(name) = linked {
             tx.commit()?;
-            return Ok(name);
+            return Ok(Some(name));
         }
         let wanted = crate::worktree::try_name_for(top);
         let mut name = wanted.clone();
@@ -425,7 +671,7 @@ impl Store {
             params![name, base_seq, chrono::Utc::now().timestamp(), &mh[..], top.to_string_lossy(), id],
         )?;
         tx.commit()?;
-        Ok(name)
+        Ok(Some(name))
     }
 
     /// The person's current request, said inside a Try's folder: the Try's next saves are
@@ -480,19 +726,24 @@ impl Store {
     fn snapshot_try(&self, conn: &rusqlite::Connection, row: &Row, dir: &Path, store: bool) -> Result<Manifest> {
         // A file that can't be read just now stays as this Try last had it.
         let last_saved = self.manifest_from_hash(&row.manifest)?;
-        let mut now = self.snapshot_dir(conn, dir, store, Some(&last_saved))?;
+        // One opened folder for the whole save: nothing read can come from elsewhere.
+        let top = self.open_top(dir)?;
+        let mut now = self.snapshot_top(conn, &top, dir, store, Some(&last_saved))?;
         if row.path.is_none() {
             return Ok(now);
         }
         let base = self.base_of(row)?;
         for (path, file) in now.iter_mut() {
             let Some(start) = base.get(path).filter(|start| start.hash != file.hash) else { continue };
-            // Still an ordinary file (never a link put there since the scan).
-            let here = dir.join(path);
-            if !fs::symlink_metadata(&here).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let (Ok(was), Ok(cur)) = (self.get_blob(&start.hash), fs::read(&here)) else { continue };
+            // Still an ordinary file, read through the opened folder. A path that leads
+            // out of it stops the save, as everywhere else.
+            let cur = match top.read(path) {
+                Ok(Some((cur, _))) => cur,
+                Ok(None) => continue,
+                Err(e) if crate::store::is_escape(&e) => return Err(e.into()), // already says it led outside
+                Err(_) => continue,
+            };
+            let Ok(was) = self.get_blob(&start.hash) else { continue };
             // The same text whatever the line endings (also where one of them mixes the two).
             if crate::worktree::same_but_line_endings(&cur, &was) {
                 file.hash = start.hash;
@@ -654,7 +905,34 @@ impl Store {
     /// it was last saved (a missing folder is never read as "every file was removed"). One
     /// that was kept or tossed opens again when its folder has changed since.
     pub fn save_try(&mut self, name: &str, why: &Why) -> Result<Changes> {
+        self.save_try_as(name, why, false)
+    }
+
+    /// The background helper's save of a worktree Try: only while it is open and no keep or
+    /// update is writing into it, both checked under the write lock, and it never opens a
+    /// kept or tossed Try again (that saves nothing). While a keep or update is writing
+    /// there, the answer is [`crate::watch::TryLater`].
+    pub fn save_try_by_helper(&mut self, name: &str, why: &Why) -> Result<Changes> {
+        self.save_try_as(name, why, true)
+    }
+
+    fn save_try_as(&mut self, name: &str, why: &Why, by_helper: bool) -> Result<Changes> {
         let found = self.try_row(name)?;
+        if by_helper && found.status != "open" {
+            return Ok(Changes::default());
+        }
+        let busy = self.is_busy(name);
+        if by_helper && busy {
+            return Err(crate::watch::TryLater.into());
+        }
+        if by_helper && self.combined_note(name).is_some() {
+            // A keep stopped on the way. The helper only reads, so it leaves the put-back
+            // (and this save) to the next `asqu save` or AI hook there.
+            return Ok(Changes::default());
+        }
+        if !busy && !by_helper {
+            self.put_back_after_a_stopped_keep(name)?;
+        }
         if found.path.is_some() {
             if !self.folder_ok(&found) {
                 return Ok(Changes::default());
@@ -679,12 +957,24 @@ impl Store {
                 }
             }
         }
+        // Take the write lock before reading the Try's last saved state, so two saves at
+        // once (an AI tool's hook and `asqu save`, say) never both record the same edit.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if by_helper && self.try_row(name)?.status != "open" {
+            tx.commit()?;
+            return Ok(Changes::default()); // kept or tossed meanwhile: left alone
+        }
         let row = self.open_try(name)?;
         let dir = self.try_dir(name);
         let ts = chrono::Utc::now().timestamp();
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let old = self.manifest_from_hash(&row.manifest)?;
         let new = self.snapshot_try(&tx, &row, &dir, true)?;
+        // A keep or update takes its lock before it writes into the folder, so if none
+        // holds it now, nothing it wrote is in what was just read.
+        if by_helper && self.is_busy(name) {
+            tx.commit()?;
+            return Err(crate::watch::TryLater.into());
+        }
         let changes = Store::diff(&old, &new);
         if changes.is_empty() {
             tx.commit()?;
@@ -829,6 +1119,7 @@ impl Store {
     /// changed in the main project meanwhile, applies the risk rule, runs the Check,
     /// then applies it and records a Timeline entry.
     pub fn keep_try(&mut self, name: &str, opts: KeepOptions, actor: &str) -> Result<KeepOutcome> {
+        self.refuse_if_busy(name)?;
         let who = Why { actor: actor.into(), ..Default::default() };
         // More work in a worktree that was kept or tossed before opens its Try again.
         if matches!(self.try_row(name), Ok(Row { path: Some(_), ref status, .. }) if status != "open") {
@@ -906,6 +1197,7 @@ impl Store {
         // once that has been written there for the check.
         let mut in_folder = &theirs;
         let mut wrote_combined = false;
+        let mut _busy: Option<fs::File> = None; // held while the folder holds the combined result
         if let (Some(cmd), false) = (&check_cmd, opts.skip_check) {
             if !crate::trust::check_is_trusted(self.root(), cmd) {
                 if cmd.chars().any(describe::is_hidden) {
@@ -927,17 +1219,33 @@ impl Store {
             // fresh copy holding only those files.
             let dir = self.try_dir(name);
             if folder_there {
+                // Until the keep is done, however it ends, the background helper leaves
+                // this Try alone (the lock is freed when `_busy` goes).
+                _busy = Some(self.hold_busy(name)?);
+                self.note_combined(name, &merged, &theirs)?;
                 self.apply(&dir, &Store::diff(&theirs, &merged), &merged)?;
                 in_folder = &merged;
                 wrote_combined = true;
             }
-            let (result, files) = if cfg.clean || !folder_there {
-                let (result, files) = self.run_check_clean(&merged, cmd)?;
-                (result, Some(files))
+            let ran = if cfg.clean || !folder_there {
+                self.run_check_clean(&merged, cmd).map(|(result, files)| (result, Some(files)))
             } else {
                 let files = crate::receipt::Checked::of(&dir).ok();
-                (run_check(cmd, &dir)?, files)
+                run_check(cmd, &dir).map(|r| (r, files))
             };
+            // Nothing kept: the Try's folder gets its own files back, or its next save
+            // would count the main project's files as the Try's work.
+            if wrote_combined && !ran.as_ref().is_ok_and(|(r, _)| r.passed) {
+                let put_back = self.put_back_try_files(name, &merged, &theirs);
+                if put_back.is_ok() {
+                    self.clear_combined(name);
+                }
+                // The check's own error first: it is what the person needs to fix.
+                let ran = ran?;
+                put_back?;
+                return Ok(KeepOutcome::CheckFailed { check: ran.0 });
+            }
+            let (result, files) = ran?;
             if !result.passed {
                 return Ok(KeepOutcome::CheckFailed { check: result });
             }
@@ -957,14 +1265,8 @@ impl Store {
                 // Only files still exactly as Asqu wrote them: anything written there during
                 // the check (an AI still working, the check itself) stays as new work.
                 if wrote_combined {
-                    let dir = self.try_dir(name);
-                    let now = self.snapshot_dir(&self.conn, &dir, false, Some(&merged))?;
-                    let untouched = |p: &String| now.get(p) == merged.get(p);
-                    let mut back = Store::diff(&merged, &theirs);
-                    back.added.retain(untouched);
-                    back.modified.retain(untouched);
-                    back.deleted.retain(untouched);
-                    self.apply(&dir, &back, &theirs)?;
+                    self.put_back_try_files(name, &merged, &theirs)?;
+                    self.clear_combined(name);
                 }
                 bail!(
                     "the main project changed while the check was running, so nothing was kept. \
@@ -996,13 +1298,32 @@ impl Store {
         Ok(KeepOutcome::Kept { seq, risk, changes, check, receipt })
     }
 
+    /// After a keep that didn't happen: the Try's folder holds the combined result
+    /// (`merged`) it was checked on. Its own files (`theirs`) go back, but only files still
+    /// exactly as Asqu wrote them: anything written there meanwhile (an AI still working,
+    /// the check itself) stays as new work.
+    fn put_back_try_files(&self, name: &str, merged: &Manifest, theirs: &Manifest) -> Result<()> {
+        let dir = self.try_dir(name);
+        let now = self.snapshot_dir(&self.conn, &dir, false, Some(merged))?;
+        let untouched = |p: &String| now.get(p) == merged.get(p);
+        let mut back = Store::diff(merged, theirs);
+        back.added.retain(untouched);
+        back.modified.retain(untouched);
+        back.deleted.retain(untouched);
+        self.apply(&dir, &back, theirs)
+    }
+
     /// `in_folder`: the files Asqu last saw or wrote in the Try's folder, all of them now
     /// kept. Never a fresh look at the folder: anything written there while the keep was
     /// going on (by a slow check, or an AI still working) hasn't been kept, and must still
     /// show as new work.
     fn mark_kept(&mut self, name: &str, seq: Option<i64>, in_folder: &Manifest) -> Result<()> {
         let row = self.try_row(name)?;
-        let _ = self.conn.execute("DELETE FROM meta WHERE key IN (?1, ?2)", params![format!("try_intent:{name}"), format!("try_reopened:{name}")]);
+        let _ = self.conn.execute(
+            "DELETE FROM meta WHERE key IN (?1, ?2)",
+            params![format!("try_intent:{name}"), format!("try_reopened:{name}")],
+        );
+        self.clear_combined(name);
         self.conn
             .execute(
                 "UPDATE tries SET status = 'kept', kept_seq = ?1, closed = ?2 WHERE name = ?3",
@@ -1034,6 +1355,7 @@ impl Store {
         dry_run: bool,
         actor: &str,
     ) -> Result<UpdateOutcome> {
+        self.refuse_if_busy(name)?;
         let who = Why { actor: actor.into(), ..Default::default() };
         if matches!(self.try_row(name), Ok(Row { path: Some(_), ref status, .. }) if status != "open") {
             let _ = self.save_try(name, &who);
@@ -1076,6 +1398,8 @@ impl Store {
             return Ok(UpdateOutcome::Updated { changes, dry_run: true });
         }
         let dir = self.try_dir(name);
+        // While the folder is half written, the background helper leaves it alone.
+        let _busy = self.hold_busy(name)?;
         self.apply(&dir, &changes, &merged)?;
         // From here on the Try starts from the main project as it is now.
         self.conn.execute(

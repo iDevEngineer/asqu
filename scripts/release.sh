@@ -133,7 +133,7 @@ for t in $targets; do
     *-windows-msvc)
       asset="asqu-$t.zip"
       cp LICENSE "$built/LICENSE.txt"
-      (cd "$built" && zip -q -j "$work/$asset" asqu.exe LICENSE.txt)
+      (cd "$built" && zip -q -j "$work/$asset" asqu.exe asqu-helper.exe LICENSE.txt)
       ;;
     *)
       case "$t" in *-apple-darwin) [ -z "$notarise" ] || sign_mac "$built" "$t" ;; esac

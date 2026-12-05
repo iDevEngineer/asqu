@@ -221,6 +221,14 @@ impl Store {
                 manifests.insert(h);
             }
         }
+        // A keep that stopped on the way: the two file lists its note names, until the Try's
+        // files are put back (only lists still stored: a stale note never fails the tidy).
+        let notes: Vec<String> = self.combined_notes()?;
+        for h in notes.iter().flat_map(|v| v.split(':')).filter_map(hex_hash) {
+            if self.conn.query_row("SELECT 1 FROM blobs WHERE hash = ?1", [&h[..]], |_| Ok(())).optional()?.is_some() {
+                manifests.insert(h);
+            }
+        }
         for m in &manifests {
             for f in self.manifest_from_hash(m)?.values() {
                 keep.insert(f.hash);
@@ -426,7 +434,7 @@ pub fn run_auto(root: &Path) -> Result<()> {
     result
 }
 
-fn hex_hash(name: &str) -> Option<Hash> {
+pub(crate) fn hex_hash(name: &str) -> Option<Hash> {
     if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

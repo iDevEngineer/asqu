@@ -8,8 +8,22 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+/// The person's own Asqu folder for these tests, never the real one.
+fn own_folder() -> &'static Path {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| tempfile::tempdir().unwrap()).path()
+}
+
 fn asqu(dir: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_asqu")).args(args).current_dir(dir).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_asqu"))
+        .args(args)
+        .current_dir(dir)
+        // One per project folder, so tests running at once don't share the helper's list.
+        .env("ASQU_HOME", own_folder().join(dir.file_name().unwrap_or_default()))
+        .env("ASQU_NO_SERVICE", "1")
+        .env("ASQU_TEST_NOT_AI", "1")
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     (out.status.code().unwrap_or(-1), text)
 }
@@ -142,7 +156,7 @@ fn setup_adds_a_marked_note_and_keeps_everything_else() {
     assert_eq!(fs::read_to_string(root.join("AGENTS.md")).unwrap(), agents);
 
     // Without --yes and without a person at the keyboard, it only explains.
-    asqu(root, &["setup", "--remove"]);
+    asqu(root, &["setup", "--remove", "--yes"]);
     let (_, ask) = asqu(root, &["setup"]);
     assert!(ask.contains("asqu setup --yes"), "{ask}");
     assert_eq!(fs::read_to_string(root.join("AGENTS.md")).unwrap(), "# Our rules\nUse tabs.\n", "removed cleanly");

@@ -16,7 +16,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show what changed since the last save
+    /// Show what changed since the last save, and whether Asqu is saving this project by itself
     Status,
     /// Save everything that changed as one Timeline entry
     Save {
@@ -35,18 +35,22 @@ enum Command {
         #[arg(long)]
         clear: bool,
     },
-    /// Add a note to AGENTS.md so any AI records your requests (asks first)
+    /// Switch on everything that records this project (asks first): the note for AI tools,
+    /// their hooks, and saving other changes by itself from login
     Setup {
-        /// Don't ask, just do it
+        /// Don't ask, just do it (only the person: an AI tool is refused even with this)
         #[arg(long)]
         yes: bool,
+        /// Don't add this project to the background helper that saves it from login
+        #[arg(long)]
+        no_background: bool,
         /// The AI tools you use, e.g. --ai cursor,codex (see `asqu setup --list`)
         #[arg(long, value_delimiter = ',')]
         ai: Vec<String>,
         /// List the AI tools Asqu can set up
         #[arg(long)]
         list: bool,
-        /// Take the notes out again
+        /// Take it all out again (notes, hooks, and the background helper for this project)
         #[arg(long)]
         remove: bool,
     },
@@ -119,6 +123,9 @@ enum Command {
         /// Seconds to wait after the last change before saving
         #[arg(long, default_value_t = 2)]
         settle: u64,
+        /// Run as the background helper: save every project switched on with `asqu setup`
+        #[arg(long, hide = true)]
+        service: bool,
     },
     /// Name the current point as a milestone, e.g. `asqu mark "v1 launched"`
     Mark { name: String },
@@ -136,7 +143,8 @@ enum Command {
         port: u16,
     },
     /// Tries: separate attempts you (or any AI) can keep or toss. A Git worktree of the
-    /// project (an AI tool's own working folder, say) is a Try by itself
+    /// project (an AI tool's own working folder, say) becomes a Try the first time Asqu
+    /// runs there
     Try {
         #[command(subcommand)]
         cmd: TryCmd,
@@ -346,7 +354,7 @@ enum TryCmd {
         /// Approve a high-risk change
         #[arg(long)]
         yes: bool,
-        /// Skip the Check
+        /// Skip the Check (asks the person when the project has one)
         #[arg(long)]
         no_check: bool,
         /// Where both sides changed a file differently, use the Try's version
@@ -462,7 +470,11 @@ fn ask(question: &str) -> Result<String> {
     print!("{question} ");
     std::io::Write::flush(&mut std::io::stdout())?;
     let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    // End of input (Ctrl+D) is "no", never a silent yes.
+    if std::io::stdin().read_line(&mut answer)? == 0 {
+        println!();
+        return Ok("n".into());
+    }
     Ok(answer.trim().to_string())
 }
 
@@ -522,7 +534,7 @@ fn remove_command(dry_run: bool) -> Result<()> {
     println!("  {entries} Timeline entr{}, {tries} open Tr{}.", if entries == 1 { "y" } else { "ies" }, if tries == 1 { "y" } else { "ies" });
     println!("Removing it:");
     println!("  - moves that history to {} (nothing is deleted)", dest.display());
-    println!("  - takes Asqu's notes and hooks for AI tools out of this folder");
+    println!("  - takes Asqu's notes and hooks for AI tools out of this folder, and stops the background helper saving it");
     println!("  - leaves your own files exactly as they are, and any backups where they are");
     println!("After that, Asqu can undo nothing here. To bring the history back, move that folder back to {}.", dir.display());
     println!("If `asqu watch` or the Asqu view is running for this folder, stop it first.");
@@ -535,6 +547,15 @@ fn remove_command(dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
+    // First off the background helper's list, so it doesn't start a new history here
+    // the moment the old one has moved.
+    let helper_had = match asqu::helper::remove(&root) {
+        Ok(had) => had,
+        Err(e) => {
+            println!("Couldn't take this folder off the background helper's list: {e:#}");
+            false
+        }
+    };
     // Fold everything into the one history file before it is moved.
     if let Ok(conn) = rusqlite::Connection::open(dir.join("store.db")) {
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
@@ -571,6 +592,9 @@ fn remove_command(dry_run: bool) -> Result<()> {
     }
     for file in asqu::aitools::remove_all(&root).unwrap_or_default() {
         println!("Removed Asqu's hooks from {}.", file.strip_prefix(&root).unwrap_or(&file).display());
+    }
+    if helper_had {
+        println!("The background helper no longer saves this folder.");
     }
     println!("Done. Asqu's history for this folder is now in {}.", dest.display());
     Ok(())
@@ -616,10 +640,10 @@ fn list_ai_tools() {
         println!("  {:<12} {}", t.id, t.name);
     }
     println!("{} have no way to run a command on events; the AGENTS.md note and", aitools::WITHOUT_HOOKS);
-    println!("the file watcher (asqu watch, or asqu open) cover them.");
+    println!("the background helper `asqu setup` starts (or asqu watch, or asqu open) cover them.");
 }
 
-fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>) -> Result<()> {
+fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no_background: bool) -> Result<()> {
     use asqu::aitools;
     use std::io::IsTerminal;
     let root = store.root().to_path_buf();
@@ -630,61 +654,95 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>) ->
         store.save(&Why { request: request.into(), actor: actor(), ..Default::default() })?;
         Ok(())
     };
+    // A step that couldn't be done is said, and the others still happen.
+    let mut failed = false;
+    let mut fail = |step: &str, e: anyhow::Error| {
+        failed = true;
+        println!("Couldn't {step}: {e:#}");
+    };
+    let cwd = std::env::current_dir()?;
+    if store.try_for_path(&cwd).is_some() {
+        println!(
+            "This folder is a Try of the project in {}: setup applies to that project (and the background helper saves its open worktree Tries too).",
+            root.display()
+        );
+    }
     store.save(&Why { actor: actor(), ..Default::default() })?; // anything unsaved goes first
     if remove {
-        for (file, changed) in asqu::setup::remove(root)? {
-            if changed {
-                println!("Removed Asqu's notes from {file}.");
+        let mut any = false;
+        match asqu::setup::remove(root) {
+            Ok(done) => {
+                for (file, changed) in done {
+                    if changed {
+                        any = true;
+                        println!("Removed Asqu's notes from {file}.");
+                    }
+                }
             }
+            Err(e) => fail("take the note for AI tools out", e),
         }
-        for file in aitools::remove_all(root)? {
-            println!("Removed Asqu's hooks from {}.", file.strip_prefix(root).unwrap_or(&file).display());
+        match aitools::remove_all(root) {
+            Ok(files) => {
+                for file in files {
+                    any = true;
+                    println!("Removed Asqu's hooks from {}.", file.strip_prefix(root).unwrap_or(&file).display());
+                }
+            }
+            Err(e) => fail("take the AI tools' hooks out", e),
         }
-        return record(store, "Removed Asqu's set-up for AI tools");
+        match asqu::helper::remove(root) {
+            Ok(true) => {
+                any = true;
+                println!("The background helper no longer saves this project.");
+            }
+            Ok(false) => {}
+            Err(e) => fail("take this project off the background helper's list", e),
+        }
+        if !any && !failed {
+            println!("Asqu wasn't set up here, so there was nothing to take out.");
+        }
+        record(store, "Removed Asqu's set-up for AI tools")?;
+        if failed {
+            anyhow::bail!("some steps couldn't be done (see above). Run `asqu setup --remove` yourself in a terminal to finish (an AI tool's sandbox can block these files)");
+        }
+        return Ok(());
     }
 
-    // Which AI tools? From --ai, or by asking.
+    // Which AI tools: the ones named, or every one whose settings are found here.
     let mut tools: Vec<&'static aitools::AiTool> = Vec::new();
     for id in ai.iter().filter(|s| !s.trim().is_empty()) {
         tools.push(aitools::find(id).with_context(|| format!("unknown AI tool \"{id}\"; see `asqu setup --list`"))?);
     }
-    if ai.is_empty()
-        && interactive
-        && !matches!(ask("Do you use AI tools in this project? [Y/n]")?.to_lowercase().as_str(), "n" | "no")
-    {
-        {
-            let found = aitools::detected(root);
-            println!("Which ones? Asqu switches on recording in each (pick any):");
-            for (i, t) in aitools::TOOLS.iter().enumerate() {
-                let mark = if found.iter().any(|f| f.id == t.id) { "  (found here)" } else { "" };
-                println!("  {:>2}. {}{mark}", i + 1, t.name);
-            }
-            println!("  Others ({}) are covered by the AGENTS.md note.", aitools::WITHOUT_HOOKS);
-            let default = if found.is_empty() { String::new() } else { " (Enter = the ones found here)".to_string() };
-            let answer = ask(&format!("Numbers, separated by spaces{default}:"))?;
-            if answer.is_empty() {
-                tools = found;
-            } else {
-                for n in answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
-                    match n.parse::<usize>().ok().and_then(|n| aitools::TOOLS.get(n.wrapping_sub(1))) {
-                        Some(t) if !tools.iter().any(|x| x.id == t.id) => tools.push(t),
-                        Some(_) => {}
-                        None => println!("  (skipped \"{n}\": not on the list)"),
-                    }
-                }
-            }
-        }
+    if ai.is_empty() {
+        tools = aitools::detected(root);
     }
 
     // What will change.
     let note = asqu::setup::plan(root);
-    let tool_plans: Vec<aitools::Plan> = tools.iter().map(|t| aitools::plan(root, t)).collect::<Result<_>>()?;
-    if note.iter().all(|p| p.up_to_date) && tool_plans.iter().all(|p| p.up_to_date) {
+    let mut tool_plans: Vec<aitools::Plan> = Vec::new();
+    for t in &tools {
+        match aitools::plan(root, t) {
+            Ok(p) => tool_plans.push(p),
+            Err(e) => fail(&format!("switch on recording in {}", t.name), e),
+        }
+    }
+    // Set up means running too: one switched off or stopped is started again.
+    let helper_set_up = asqu::helper::listed(root)
+        && asqu::helper::installed()
+        && (asqu::helper::running() || !asqu::helper::for_real());
+    let background = !no_background && !helper_set_up;
+    let backup = !asqu::backup::places(root).is_empty()
+        && !matches!(asqu::backup::last_result(root), asqu::backup::Last::Ok);
+    if note.iter().all(|p| p.up_to_date) && tool_plans.iter().all(|p| p.up_to_date) && !background && !backup {
         println!("Already set up.");
         claude_md_hint(root);
+        println!("{}", asqu::recording::check(root).block());
+        if failed {
+            anyhow::bail!("some steps couldn't be done (see above)");
+        }
         return Ok(());
     }
-    println!("So that your AI tools save your requests in your own words, Asqu will:");
+    println!("So that everything in this project is recorded, Asqu will:");
     for p in &note {
         let what = if p.up_to_date { "already up to date" } else if p.exists { "add a short note (nothing else changes)" } else { "create it with a short note" };
         println!("  {:<34} {what}", p.file);
@@ -694,33 +752,158 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>) ->
         let what = if p.up_to_date { "already set up".to_string() } else if p.exists { format!("add Asqu's hooks for {} (nothing else changes)", p.tool.name) } else { format!("create it, with Asqu's hooks for {}", p.tool.name) };
         println!("  {rel:<34} {what}");
     }
-    if !yes {
-        if !interactive {
-            println!("Run `asqu setup --yes` (with --ai <tools> for hooks) to go ahead.");
-            return Ok(());
-        }
-        if matches!(ask("Go ahead? [Y/n]")?.to_lowercase().as_str(), "n" | "no") {
-            println!("Nothing changed.");
-            return Ok(());
+    if tools.is_empty() {
+        println!("  {:<34} none found here; name yours with --ai (see `asqu setup --list`)", "AI tools' hooks");
+    }
+    if background {
+        println!(
+            "  {:<34} save other changes by itself, from login (one helper for all your projects; skip with --no-background)",
+            "Background helper"
+        );
+    }
+    if backup {
+        println!("  {:<34} back up now to the place you linked", "Backup");
+    }
+    if background && cfg!(target_os = "macos") {
+        let home = asqu::platform::home_dir().and_then(|h| h.canonicalize().ok());
+        let protected = home.is_some_and(|h| {
+            ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].iter().any(|d| root.starts_with(h.join(d)))
+        });
+        if protected {
+            println!("  Note: this project is in a folder macOS protects. The Mac may ask you to let Asqu in; if it");
+            println!("  doesn't save, allow it in System Settings > Privacy & Security > Files and Folders.");
         }
     }
-    for file in asqu::setup::apply(root)? {
-        println!("Skipped {file}: it's a link to a file outside this project, so Asqu won't change it.");
+    if interactive && matches!(ask("Go ahead? [Y/n]")?.to_lowercase().as_str(), "n" | "no") {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    match asqu::setup::apply(root) {
+        Ok(skipped) => {
+            for file in skipped {
+                println!("Skipped {file}: it's a link to a file outside this project, so Asqu won't change it.");
+            }
+        }
+        Err(e) => fail("write the note for AI tools to AGENTS.md", e),
     }
     for p in tool_plans.iter().filter(|p| !p.up_to_date) {
         match aitools::apply(root, p.tool) {
             Ok(_) => println!("Switched on recording in {}.", p.tool.name),
-            Err(e) => println!("Skipped {}: {e:#}", p.tool.name),
+            Err(e) => fail(&format!("switch on recording in {}", p.tool.name), e),
+        }
+    }
+    if background {
+        match asqu::helper::add(root).and_then(|_| asqu::helper::install()) {
+            Ok(_) => {
+                if asqu::helper::for_real() {
+                    println!("The background helper now saves this project, from login.");
+                } else {
+                    println!("Added this project to the background helper's list (test mode: no real login item was written).");
+                }
+                if asqu::helper::for_real() {
+                    if cfg!(target_os = "macos") {
+                        println!("(macOS shows a notice that a background item was added. It's listed in System Settings > General >");
+                        println!(" Login Items & Extensions, where you can switch it off.)");
+                    } else if cfg!(windows) {
+                        println!("(It's listed in Settings > Apps > Startup, where you can switch it off.)");
+                    }
+                    asqu::helper::wait_until_saving(root, std::time::Duration::from_secs(8));
+                }
+            }
+            Err(e) => fail("start the background helper", e),
         }
     }
     record(store, "Set up Asqu for AI tools")?;
-    println!("Done. Your AI tools now record your requests; start a new session in each to pick it up.");
+    if backup {
+        for (place, r) in asqu::backup::back_up_all(store) {
+            match r {
+                Ok(seq) => println!("Backed up to {} (history up to #{seq}).", place.label()),
+                Err(e) => fail(&format!("back up to {}", place.label()), e),
+            }
+        }
+    }
     if !tool_plans.is_empty() {
-        println!("(The hooks run `asqu`, so it needs to be on your PATH, as the installer sets up.)");
+        println!("Start a new session in each AI tool to pick up its hooks. (They run `asqu`, so it needs to be on your PATH, as the installer sets up.)");
     }
     claude_md_hint(root);
+    println!();
+    println!("{}", asqu::recording::check(root).block());
     println!("Undo all of this any time with `asqu setup --remove`.");
+    if failed {
+        println!();
+        if interactive {
+            anyhow::bail!("some steps couldn't be done (see above)");
+        }
+        anyhow::bail!(
+            "some steps couldn't be done (see above). If an AI tool ran this, its sandbox may have blocked them: \
+             run `asqu setup` yourself in a terminal"
+        );
+    }
     Ok(())
+}
+
+/// In a Try's folder: whether its edits are saved by themselves.
+fn worktree_recording_line(store: &Store, name: &str) -> String {
+    let status = store.try_status(name).unwrap_or_default();
+    if store.helper_saves_try(name) {
+        "Recording: edits in this folder are saved by themselves (the background helper saves this project's open Tries).".into()
+    } else if !store.is_worktree_try(name) {
+        "Recording: edits in this folder are saved when an AI tool with Asqu's hooks finishes a request, or when \
+         someone runs `asqu save` here. The background helper saves only the main project and its Git worktrees."
+            .into()
+    } else if store.combined_note(name).is_some() {
+        "Recording: a keep of this Try stopped on the way. Run `asqu save` here (or let an AI hook do it) to put the \
+         Try's own files back; after that the background helper saves it by itself again."
+            .into()
+    } else if status == "kept" || status == "tossed" {
+        format!(
+            "Recording: this Try was {status}, so nothing saves this folder by itself. Run `asqu save` here to open it \
+             again and record the edits."
+        )
+    } else {
+        format!(
+            "Recording: edits in this folder are saved when an AI tool with Asqu's hooks finishes a request, or when \
+             someone runs `asqu save` here. To have them saved by themselves, the person can run `asqu setup` in {}.",
+            store.root().display()
+        )
+    }
+}
+
+/// `asqu watch --service`: the background helper, started by the system at login.
+fn service_command(settle: u64) -> Result<()> {
+    // Windows starts it from a file in the Startup folder, in a window of its own: it starts
+    // itself again with no window, and that window closes.
+    #[cfg(windows)]
+    if std::env::var_os("ASQU_HELPER_CHILD").is_none() {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args(["watch", "--service", "--settle", &settle.to_string()])
+            .env("ASQU_HELPER_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        asqu::platform::detach(&mut cmd);
+        cmd.spawn().context("couldn't start the helper")?;
+        return Ok(());
+    }
+    let who = actor();
+    asqu::helper::serve(std::time::Duration::from_secs(settle), move |root| {
+        let has_history = |dir: &std::path::Path| dir.join(asqu::store::DIR).join("store.db").is_file();
+        let why = Why { actor: who.clone(), ..Default::default() };
+        // A listed project saves as itself, even one that is a Git worktree with its own
+        // history. Anything else (a history planted inside a worktree Try) is that Try's.
+        if asqu::helper::listed(root) && has_history(root) {
+            Store::open_at(root)?.save(&why)?;
+        } else if let Some(main) = asqu::worktree::main_of(root).filter(|m| has_history(m)) {
+            // An open worktree Try of a listed project: its edits are that Try's. Read
+            // through link-proof folder handles; a kept or tossed Try is never opened again.
+            let mut store = Store::open_at(&main)?;
+            if let Some(name) = store.try_for_path(root) {
+                store.save_try_by_helper(&name, &why)?;
+            }
+        }
+        // Otherwise nothing: a history taken out (`asqu remove`) is never started again.
+        Ok(())
+    })
 }
 
 fn claude_md_hint(root: &std::path::Path) {
@@ -1016,7 +1199,11 @@ fn try_command(store: &mut Store, cmd: TryCmd) -> Result<()> {
                 KeepOutcome::CheckFailed { check } => {
                     println!("The check failed (`{}`), so nothing was kept. Last output:", printable(&check.command));
                     print_quoted(&check.output);
-                    println!("Fix it in {} and keep again.", store.try_dir(&name).display());
+                    println!(
+                        "Nothing was kept, and the Try's folder holds its own files again ({}). Fix them there and keep \
+                         again; to check against the main project's latest work, run `asqu try update {name}` first.",
+                        store.try_dir(&name).display()
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1563,6 +1750,18 @@ fn main() -> Result<()> {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
         }
+        if kind.or_else(|| asqu::event::kind_in(&input)) == Some(asqu::event::Kind::Start) {
+            // Runs just before an AI's edit: it must never hold the edit up for long, and it
+            // always lets it go ahead (whatever happens here, the answer is success).
+            let (ai, actor) = (ai.map(str::to_string), actor());
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = asqu::event::handle(kind, ai.as_deref(), &input, &actor);
+                let _ = done.send(());
+            });
+            let _ = finished.recv_timeout(asqu::event::START_LIMIT);
+            return Ok(());
+        }
         if let Err(e) = asqu::event::handle(kind, ai, &input, &actor()) {
             eprintln!("asqu: {e:#}");
         }
@@ -1577,6 +1776,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Command::Remove { dry_run } => return remove_command(*dry_run),
+        Command::Watch { settle, service: true } => return service_command(*settle),
         Command::Tools { format } => {
             println!("{}", serde_json::to_string_pretty(&asqu::tools::export(format)?)?);
             return Ok(());
@@ -1684,7 +1884,12 @@ fn main() -> Result<()> {
                 anyhow::bail!("{none_yet}");
             }
             if let Command::Brief { json: true } = cli.command {
-                println!("{}", serde_json::json!({ "linked": false, "history": false, "note": none_yet }));
+                let top = cwd.ancestors().find(|d| asqu::store::is_working_copy(d)).unwrap_or(&cwd);
+                println!(
+                    "{}",
+                    serde_json::json!({ "linked": false, "history": false, "note": none_yet,
+                        "recording": asqu::recording::check(top).to_json() })
+                );
                 return Ok(());
             }
             println!("{none_yet}");
@@ -1695,6 +1900,36 @@ fn main() -> Result<()> {
     if let Command::Setup { list: true, .. } = cli.command {
         list_ai_tools();
         return Ok(());
+    }
+    // Setting up is the person's decision: run by an AI tool (even with --yes), nothing at
+    // all changes (no history is started either).
+    if let Command::Setup { remove, .. } = cli.command {
+        if let Some(tool) = asqu::platform::ai_tool_running() {
+            let top = cwd.ancestors().find(|d| asqu::store::is_working_copy(d)).unwrap_or(&cwd);
+            if let Some(why) = Store::not_a_project(top) {
+                anyhow::bail!("{why}");
+            }
+            let what = if remove { "setup --remove" } else { "setup" };
+            anyhow::bail!(
+                "nothing was changed: this was run by {tool}, and setting Asqu up (or taking it out) is the \
+                 person's decision. Ask them to run `asqu {what}` themselves in a terminal."
+            );
+        }
+    }
+    // Run by a program without --yes, nothing changes either.
+    if let Command::Setup { yes: false, .. } = cli.command {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let top = cwd.ancestors().find(|d| asqu::store::is_working_copy(d)).unwrap_or(&cwd);
+            if let Some(why) = Store::not_a_project(top) {
+                anyhow::bail!("{why}");
+            }
+            let what = if matches!(cli.command, Command::Setup { remove: true, .. }) { "setup --remove" } else { "setup" };
+            anyhow::bail!(
+                "nothing was changed. Setting Asqu up (or taking it out) is the person's decision: run `asqu {what}` \
+                 yourself in a terminal.\n(A script the person runs can use `asqu {what} --yes`. An AI tool must never \
+                 pass --yes: ask the person.)"
+            );
+        }
     }
 
     let mut store = Store::open_or_create(&cwd)?;
@@ -1887,7 +2122,7 @@ fn main() -> Result<()> {
             }
             std::process::exit(status.code().unwrap_or(1));
         }
-        Command::Watch { settle } if store.try_for_path(&std::env::current_dir()?).is_some() => {
+        Command::Watch { settle, .. } if store.try_for_path(&std::env::current_dir()?).is_some() => {
             let in_try = store.try_for_path(&std::env::current_dir()?).unwrap_or_default();
             let dir = store.try_dir(&in_try);
             println!("Asqu is watching Try \"{in_try}\" ({}) — changes are saved in the Try automatically. Ctrl+C to stop.", dir.display());
@@ -1957,7 +2192,7 @@ fn main() -> Result<()> {
                 println!("Got it. Changes will be saved as: \"{}\"", request.trim());
             }
         }
-        Command::Setup { yes, remove, ai, .. } => setup_command(&mut store, yes, remove, ai)?,
+        Command::Setup { yes, remove, ai, no_background, .. } => setup_command(&mut store, yes, remove, ai, no_background)?,
         Command::Mark { name } => {
             let seq = store.mark(&name, &actor())?;
             println!("Marked #{seq} as \"{name}\". Return any time with `asqu back \"{name}\"`.");
@@ -2065,7 +2300,7 @@ fn main() -> Result<()> {
                 println!("in ~/.asqu/api-token (readable only by you). Ctrl+C to stop.");
             })?;
         }
-        Command::Watch { settle } => {
+        Command::Watch { settle, .. } => {
             let root = store.root().to_path_buf();
             println!("Asqu is watching {} — changes are saved automatically. Ctrl+C to stop.", root.display());
             let last_change = std::cell::Cell::new(std::time::Instant::now());
@@ -2121,6 +2356,7 @@ fn main() -> Result<()> {
                 println!("{} file(s) differ from where it started.", c.count());
             }
             println!("Keep its work: `asqu try keep {name}`. Bring in the main project's changes: `asqu try update {name}`.");
+            println!("{}", worktree_recording_line(&store, &name));
         }
         Command::Status => {
             // Newer work from the Hub first, so the answer is about the latest.
@@ -2165,21 +2401,39 @@ fn main() -> Result<()> {
             for note in asqu::hub::clash_notes(&store) {
                 println!("{note}");
             }
-        }
-        Command::Brief { json } => match asqu::hub::brief(&mut store) {
-            None if json => println!(
-                "{}",
-                serde_json::json!({ "linked": false, "note": "This project isn't shared on the Hub, so it has no brief. Share it with `asqu link hub`." })
-            ),
-            None => println!("This project isn't shared on the Hub, so it has no brief. Share it with `asqu link hub`."),
-            Some((v, _)) if json => println!("{}", serde_json::to_string_pretty(&v)?),
-            Some((v, got)) => {
-                if let Some(got) = got {
-                    tell_received(&got);
-                }
-                println!("{}", asqu::hub::brief_text(&v));
+            let recording = asqu::recording::check(store.root());
+            if recording.all_on() {
+                println!("{}", recording.line());
+            } else {
+                println!("{}", recording.block());
             }
-        },
+        }
+        Command::Brief { json } => {
+            let recording = asqu::recording::check(store.root());
+            match asqu::hub::brief(&mut store) {
+                None if json => println!(
+                    "{}",
+                    serde_json::json!({ "linked": false, "note": "This project isn't shared on the Hub, so it has no brief. Share it with `asqu link hub`.",
+                        "recording": recording.to_json() })
+                ),
+                None => {
+                    println!("This project isn't shared on the Hub, so it has no brief. Share it with `asqu link hub`.");
+                    println!("{}", recording.block());
+                }
+                Some((mut v, _)) if json => {
+                    v["recording"] = recording.to_json();
+                    println!("{}", serde_json::to_string_pretty(&v)?)
+                }
+                Some((v, got)) => {
+                    if let Some(got) = got {
+                        tell_received(&got);
+                    }
+                    println!("{}", asqu::hub::brief_text(&v));
+                    println!();
+                    println!("{}", recording.block());
+                }
+            }
+        }
         Command::Share { files } => {
             let shared = asqu::hub::share(store.root(), &files)?;
             println!(
@@ -2202,10 +2456,15 @@ fn main() -> Result<()> {
                 } else {
                     println!("Saved Try \"{name}\": {}.", asqu::describe::summarize(&c, None));
                 }
+                if !store.helper_saves_try(&name) {
+                    println!("{}", worktree_recording_line(&store, &name));
+                }
                 return Ok(());
             }
             let why = Why { request: why, actor: actor(), agent, ..Default::default() };
+            let first = store.head_seq()?.is_none();
             let saved = store.save(&why)?;
+            let saved_any = saved.is_some();
             tell_skipped(&store);
             store.clear_intent(); // a manual save marks the current task as finished
             match saved {
@@ -2221,6 +2480,17 @@ fn main() -> Result<()> {
             }
             for note in asqu::hub::clash_notes(&store) {
                 println!("{note}");
+            }
+            let recording = asqu::recording::check(store.root());
+            if first && saved_any {
+                println!();
+                println!("This is the first save here, so Asqu has started a history for this folder.");
+                println!("{}", recording.block());
+                if !recording.saving_off().is_empty() {
+                    println!("Until these are on, some changes are only recorded when someone runs `asqu save`. Run `asqu setup` to switch them on.");
+                }
+            } else if let Some(line) = recording.save_reminder() {
+                println!("{line}");
             }
         }
         Command::Log { limit } => {

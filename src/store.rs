@@ -246,6 +246,27 @@ impl Store {
         Some(why)
     }
 
+    /// Links the Git worktree at `top` as a Try of `main`, only when `main` already has a
+    /// history of its own. Never starts a history and never saves anywhere else: `None`
+    /// when it isn't (or can't be) a Try.
+    pub fn link_only(main: &Path, top: &Path) -> Link {
+        if !main.join(DIR).join("store.db").is_file() {
+            return Link::Unknown;
+        }
+        let Ok(top) = top.canonicalize() else { return Link::Unknown };
+        let Ok(mut store) = Self::open_at(main) else { return Link::Unknown };
+        if matches!(store.worktree_try(&top), Ok(Some(_))) {
+            return Link::Linked;
+        }
+        // Git not there, or too slow, just now: not an answer about the worktree.
+        let Ok(commit) = crate::worktree::base_commit(&top, main) else { return Link::Unknown };
+        match store.link_worktree(&top, &commit) {
+            Ok(Some(_)) => Link::Linked,
+            Ok(None) => Link::NotATry,
+            Err(_) => Link::Unknown,
+        }
+    }
+
     /// Opens the main project's store for a confirmed worktree, linking the worktree as a
     /// Try the first time. `None` when it can't be a Try (the worktree is then a project of
     /// its own): nothing is created in that case. A link that fails part-way is an error,
@@ -266,7 +287,11 @@ impl Store {
         // Before anything is created: can git say where this worktree started?
         let Ok(commit) = crate::worktree::base_commit(&top, main) else { return Ok(None) };
         let mut store = Self::open_at(main)?;
-        store.link_worktree(&top, &commit)?;
+        // A starting point that can't be confirmed from files inside the project: the
+        // worktree stays a project of its own.
+        if store.link_worktree(&top, &commit)?.is_none() {
+            return Ok(None);
+        }
         Ok(Some(store))
     }
 
@@ -842,7 +867,56 @@ impl Store {
     /// `last_saved`: what this folder held when it was last recorded, used for a file that
     /// can't be read just now. `None`: the project's latest Timeline entry.
     pub(crate) fn snapshot_dir(&self, conn: &Connection, dir: &Path, store: bool, last_saved: Option<&Manifest>) -> Result<Manifest> {
-        refuse_linked_folder(dir)?; // never read files from elsewhere into the history
+        let top = self.open_top(dir)?;
+        self.snapshot_top(conn, &top, dir, store, last_saved)
+    }
+
+    /// Opens a folder to save: the project's own, a Try's folder inside `.asqu` (opened
+    /// within the project, so it can't lead out of it), or a Git worktree confirmed as one
+    /// of this project's both by its path and by what is read through the opened folder.
+    pub(crate) fn open_top(&self, dir: &Path) -> Result<Top> {
+        if dir == self.root {
+            return Top::open_path(dir);
+        }
+        if let Ok(rel) = dir.strip_prefix(&self.root) {
+            // A Try's folder that is a link is refused, as it always was: it would record
+            // another folder's files as the Try's own.
+            refuse_linked_folder(dir)?;
+            let root = Top::open_path(&self.root)?;
+            if !root.0.symlink_metadata(rel).is_ok_and(|m| m.is_dir()) {
+                bail!("refusing to use {}: it's a link to somewhere else", dir.display());
+            }
+            let inner = root.0.open_dir(rel).map_err(|e| leads_outside(e, &rel.to_string_lossy()))?;
+            let top = Top(inner);
+            if !top.is_at(dir) {
+                bail!("{} changed while it was being opened, so nothing was saved", dir.display());
+            }
+            return Ok(top);
+        }
+        if crate::worktree::main_of(dir).as_deref() != Some(self.root.as_path()) {
+            bail!("refusing to read {}: it isn't a worktree of this project", dir.display());
+        }
+        let by_path = crate::platform::read_small_file(&dir.join(".git"), 4096);
+        let top = Top::open_path(dir)?;
+        let through = top.stat(".git").ok().filter(|m| m.is_file() && m.len() <= 4096).and_then(|_| top.read(".git").ok().flatten()).filter(|(_, m)| m.len() <= 4096).map(|(d, _)| d);
+        if by_path.is_none() || by_path != through {
+            bail!(
+                "refusing to read {}: the folder changed while it was being opened, so nothing was saved. \
+                 A program may be swapping folders for links",
+                dir.display()
+            );
+        }
+        Ok(top)
+    }
+
+    pub(crate) fn snapshot_top(
+        &self,
+        conn: &Connection,
+        top: &Top,
+        dir: &Path,
+        store: bool,
+        last_saved: Option<&Manifest>,
+    ) -> Result<Manifest> {
         let use_cache = dir == self.root;
         let now_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as i64;
         let mut get = conn.prepare_cached("SELECT size, mtime_ns, hash FROM file_cache WHERE path = ?1")?;
@@ -857,7 +931,30 @@ impl Store {
         let head = self.head_manifest()?;
         let mut skipped = Vec::new();
         let mut m = Manifest::new();
+        // A folder other than the project's own may be reached through folders a program
+        // can swap. The list of files comes from its path, so it must still be the folder
+        // that was opened, before and after listing: otherwise nothing is saved.
+        let same_folder = || -> Result<()> {
+            if dir != self.root && !top.is_at(dir) {
+                bail!(
+                    "{} changed while it was being saved, so nothing was saved. A program may be swapping folders for links",
+                    dir.display()
+                );
+            }
+            Ok(())
+        };
+        same_folder()?;
         let (found, unreadable) = scan::walk_noting_unreadable(dir)?;
+        same_folder()?;
+        // Tests: time to swap a folder between listing and reading.
+        if cfg!(debug_assertions) {
+            if let Some(ms) = std::env::var("ASQU_TEST_PAUSE_BEFORE_READ_MS").ok().and_then(|v| v.parse().ok()) {
+                if let Some(marker) = std::env::var_os("ASQU_TEST_PAUSE_MARKER") {
+                    let _ = fs::write(marker, "paused");
+                }
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
         // A folder this person may not look inside is no reason to stop every save, and
         // never a sign its files are gone: they stay as they were last saved.
         for folder in &unreadable {
@@ -873,11 +970,13 @@ impl Store {
             }
             m.extend(kept);
         }
-        for (rel, abs) in found {
-            let meta = match fs::metadata(&abs) {
-                Ok(meta) => meta,
+        for (rel, _) in found {
+            // Looked at through the opened folder only, never by its path.
+            let meta = match top.stat(&rel) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue, // no longer an ordinary file
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // removed mid-scan
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(leads_outside(e, &rel).into()),
             };
             // Huge files (videos and the like) don't belong in the history.
             let known = head.contains_key(&rel)
@@ -888,9 +987,10 @@ impl Store {
                 continue;
             }
             let size = meta.len() as i64;
-            let exec = is_exec(&meta);
+            let mut exec = is_exec_cap(&meta);
             let mtime_ns = meta
                 .modified()?
+                .into_std()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or(0);
@@ -908,8 +1008,14 @@ impl Store {
             let h = match hit {
                 Some(h) => h,
                 None => {
-                    let data = match fs::read(&abs) {
-                        Ok(d) => d,
+                    let (data, (size, mtime_ns)) = match top.read(&rel) {
+                        Ok(Some((d, m))) => {
+                            // What was read, not what was looked at a moment before.
+                            exec = is_exec(&m);
+                            let t = m.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
+                            (d, (m.len() as i64, t))
+                        }
+                        Ok(None) => continue, // no longer an ordinary file
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                         // Another program holds it (its own lock file, an open database).
                         // That is no reason to stop, and never a sign the file is gone: it
@@ -1722,7 +1828,89 @@ pub fn is_reserved_name(name: &str) -> bool {
     base == ".git" || base == ".asqu" || base.starts_with("git~") || base.starts_with("asqu~")
 }
 
-/// Refuses a folder Asqu is about to write into (a Try's folder) if it's a link.
+/// A folder opened once, for a save. Every file Asqu stores is read through it, resolved
+/// so that no path inside can lead out of it: a folder swapped for a link to somewhere else
+/// in the middle of a save (by any program that can write inside the project) never brings
+/// another place's files into the history.
+pub(crate) struct Top(cap_std::fs::Dir);
+
+impl Top {
+    fn open_path(dir: &Path) -> Result<Self> {
+        refuse_linked_folder(dir)?;
+        let d = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+            .with_context(|| format!("opening {}", dir.display()))?;
+        Ok(Top(d))
+    }
+
+    /// Is `dir`'s path still this opened folder? (Always yes where the system can't tell.)
+    fn is_at(&self, dir: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            use std::os::unix::fs::MetadataExt;
+            match (fs::metadata(dir), self.0.dir_metadata()) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            true
+        }
+    }
+
+    /// The size and times of a file inside, without following a link and never outside.
+    pub(crate) fn stat(&self, rel: &str) -> std::io::Result<cap_std::fs::Metadata> {
+        self.0.symlink_metadata(rel)
+    }
+
+    /// An ordinary file inside, and what it is now (from the open file itself). `None`
+    /// when it isn't an ordinary file any more. A pipe or device is never waited on.
+    pub(crate) fn read(&self, rel: &str) -> std::io::Result<Option<(Vec<u8>, fs::Metadata)>> {
+        use std::io::Read;
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK); // a pipe is never waited on
+        }
+        let file = self.0.open_with(rel, &opts).map_err(|e| leads_outside(e, rel))?.into_std();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        (&file).read_to_end(&mut data)?;
+        Ok(Some((data, meta)))
+    }
+}
+
+
+/// A path that leads out of the folder being saved is a sign someone is trying to slip
+/// other files in: the whole save stops (it's never treated as "removed" or "locked").
+pub(crate) fn leads_outside(e: std::io::Error, rel: &str) -> std::io::Error {
+    if !is_escape(&e) {
+        return e;
+    }
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} led outside the folder being saved ({e}), so nothing was saved. A program may be swapping \
+             folders for links to slip other files into the history",
+            crate::describe::printable(rel)
+        ),
+    )
+}
+
+/// A path refused for leading out of an opened folder (the system's own "permission
+/// denied" always carries its error number; this one doesn't).
+pub(crate) fn is_escape(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error().is_none()
+}
+
+/// Refuses a folder Asqu is about to read or write into (a Try's folder) if it's a link.
 fn refuse_linked_folder(dir: &Path) -> Result<()> {
     if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("refusing to use {}: it's a link to somewhere else", dir.display());
@@ -1732,7 +1920,7 @@ fn refuse_linked_folder(dir: &Path) -> Result<()> {
 
 /// Refuses a `.asqu` folder (or the folders and files Asqu writes in it) that is a link.
 fn refuse_planted_links(dir: &Path) -> Result<()> {
-    for name in ["", "large", "tries", "store.db", "store.db-wal", "store.db-shm", ROLLBACK_COPY, ROLLBACK_COPY_V6] {
+    for name in ["", "large", "tries", "store.db", "store.db-wal", "store.db-shm", ROLLBACK_COPY, ROLLBACK_COPY_V6, crate::recording::MARKER] {
         let p = if name.is_empty() { dir.to_path_buf() } else { dir.join(name) };
         if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
             bail!(
@@ -1748,16 +1936,39 @@ fn refuse_planted_links(dir: &Path) -> Result<()> {
 /// Writes a file inside `.asqu` without ever following a link planted at its name: the
 /// data goes into a brand-new temporary file, which then replaces whatever is at `path`
 /// (renaming replaces a link itself, never what it points to).
+/// What linking a worktree as a Try came to.
+pub enum Link {
+    Linked,
+    /// Its starting point can't be confirmed from files inside the project.
+    NotATry,
+    /// No answer just now (git missing or slow, the history busy): try again later.
+    Unknown,
+}
+
 pub(crate) fn write_file_safely(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut r = [0u8; 8];
     getrandom::getrandom(&mut r).map_err(|e| anyhow::anyhow!("{e}"))?;
     let tmp = path.with_file_name(format!(".asqu-write-{}.tmp", hash::hex(&r)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    f.write_all(data)?;
-    drop(f);
-    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    let written = (|| -> Result<()> {
+        // A file replaced keeps who may read it (a settings file only its owner may read,
+        // say). Set while the new file is still empty, so its contents are never readable
+        // by more people than before, even for a moment.
+        if let Ok(old) = fs::symlink_metadata(path) {
+            if old.file_type().is_file() {
+                f.set_permissions(old.permissions())?;
+            }
+        }
+        f.write_all(data)?;
+        drop(f);
+        fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn remove_file(dir: &Path, rel: &str) -> Result<()> {
@@ -1790,6 +2001,17 @@ fn is_exec(_meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
+fn is_exec_cap(meta: &cap_std::fs::Metadata) -> bool {
+    use cap_std::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_exec_cap(_meta: &cap_std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn set_exec(path: &Path, exec: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = fs::metadata(path)?.permissions();
@@ -1802,4 +2024,22 @@ fn set_exec(path: &Path, exec: bool) -> Result<()> {
 #[cfg(not(unix))]
 fn set_exec(_path: &Path, _exec: bool) -> Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod top_tests {
+    #[test]
+    fn a_pipe_is_never_waited_on() {
+        let t = tempfile::tempdir().unwrap();
+        let pipe = t.path().join("p");
+        let c = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let top = super::Top::open_path(t.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(top.read("p").map(|r| r.is_none()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("reading a pipe waited");
+        assert!(got.unwrap(), "a pipe isn't an ordinary file");
+    }
 }

@@ -153,6 +153,56 @@ pub fn person_confirms(question: &str) -> anyhow::Result<bool> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+/// The AI tool running Asqu, by the sign each one leaves in its programs' surroundings, when
+/// no person is at a terminal. Used to refuse what only the person may do (setting Asqu up
+/// or taking it out), even when the AI passes `--yes`. Like `person_confirms`, it stops
+/// mistakes and instructions hidden in a project, not a program set on cheating.
+pub fn ai_tool_running() -> Option<&'static str> {
+    use std::io::IsTerminal;
+    // Tests run inside AI tools too: development builds can say they're the person's script.
+    if cfg!(debug_assertions) && std::env::var("ASQU_TEST_NOT_AI").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    const SIGNS: [(&str, &str); 6] = [
+        ("CLAUDECODE", "Claude Code"),
+        ("CLAUDE_CODE_ENTRYPOINT", "Claude Code"),
+        ("CURSOR_AGENT", "Cursor"),
+        ("CODEX_SANDBOX", "Codex"),
+        ("CODEX_THREAD_ID", "Codex"),
+        ("GEMINI_CLI", "Gemini CLI"),
+    ];
+    SIGNS.iter().find(|(var, _)| std::env::var_os(var).is_some_and(|v| !v.is_empty())).map(|(_, name)| *name)
+}
+
+/// A small file read by its path, at most `max` bytes: `None` if it isn't an ordinary
+/// file (a link, a pipe or a device is never followed or waited on) or is bigger.
+pub fn read_small_file(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    // Windows has no "don't follow" flag here: a link there is refused by looking first.
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= max).then_some(data)
+}
+
 /// A path as other programs expect it. Windows' long form (`\\?\C:\...`) is exact, but
 /// the command prompt and many tools can't use it, so it's shortened to `C:\...` when
 /// handing a path to a project's own commands. Other paths are left as they are.
