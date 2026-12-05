@@ -35,6 +35,9 @@ fn cmd(dir: &Path, home: &Path, args: &[&str]) -> Command {
         .env("ASQU_AUTO_BACKUP", "0")
         .env("ASQU_WATCH_FRESH_MS", "3000")
         .env("ASQU_SERVICE_POLL_MS", "200")
+        // On Windows `watch --service` starts a windowless copy of itself and ends; tests
+        // run that copy directly, as on Mac and Linux, so they can watch and stop it.
+        .env("ASQU_HELPER_CHILD", "1")
         .env_remove("ASQU_SERVICE_FOR_REAL")
         .env_remove("ASQU_TEST_PERSON")
         .stdin(Stdio::null());
