@@ -374,7 +374,12 @@ fn a_note_in_claude_local_md_counts_and_setup_remove_takes_it_out() {
     fs::write(e.project.join("CLAUDE.md"), "# Team rules\n").unwrap();
     ok(&e.project, &e.home, &["setup", "--yes", "--no-background"]);
     let out = ok(&e.project, &e.home, &["status"]);
-    assert!(line_for(&out, "Claude Code sees the note").trim_start().starts_with("off"), "{out}");
+    assert!(!out.contains("Claude Code sees the note"), "setup added the line to CLAUDE.md: {out}");
+    // The person takes the line out again: said as off, with setup as the fix.
+    fs::write(e.project.join("CLAUDE.md"), "# Team rules\n").unwrap();
+    let out = ok(&e.project, &e.home, &["status"]);
+    let l = line_for(&out, "Claude Code sees the note");
+    assert!(l.trim_start().starts_with("off") && l.contains("asqu setup"), "{out}");
 
     // An AI tool copied the note into CLAUDE.local.md by itself.
     let agents = fs::read_to_string(e.project.join("AGENTS.md")).unwrap();
@@ -384,7 +389,7 @@ fn a_note_in_claude_local_md_counts_and_setup_remove_takes_it_out() {
 
     ok(&e.project, &e.home, &["setup", "--remove", "--yes"]);
     assert_eq!(fs::read_to_string(e.project.join("CLAUDE.local.md")).unwrap(), "# Mine\n");
-    assert_eq!(fs::read_to_string(e.project.join("CLAUDE.md")).unwrap(), "# Team rules\n", "CLAUDE.md never changed");
+    assert_eq!(fs::read_to_string(e.project.join("CLAUDE.md")).unwrap(), "# Team rules\n", "CLAUDE.md left as the person had it");
 }
 
 #[test]

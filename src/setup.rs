@@ -5,7 +5,10 @@
 //! a short, clearly marked note to it, asking the AI to record the person's request in
 //! their own words. No special connection to any one AI is needed.
 //!
-//! Only the marked section is ever touched; everything else in those files is kept.
+//! Claude Code reads CLAUDE.md instead when a project has one, so there Asqu adds one marked
+//! line at its top that pulls AGENTS.md in.
+//!
+//! Only the marked sections are ever touched; everything else in those files is kept.
 
 use anyhow::Result;
 use std::fs;
@@ -48,6 +51,59 @@ pub fn claude_md_hides_note(root: &Path) -> bool {
         .and_then(|p| fs::read_to_string(p).ok())
         .is_some_and(|t| t.contains(START) || t.contains("@AGENTS.md"));
     hides && !local
+}
+
+/// True when setup should add the line that pulls AGENTS.md into CLAUDE.md: Claude wouldn't
+/// see the note, and CLAUDE.md is a file of its own (not a link to AGENTS.md, which gets the
+/// note itself).
+pub fn needs_import(root: &Path) -> bool {
+    let real = |file: &str| resolve(root, file).map(|p| p.canonicalize().unwrap_or(p));
+    // (An AGENTS.md that links outside the project gets no note, so there is nothing to pull in.)
+    let (claude, agents) = (real("CLAUDE.md"), real("AGENTS.md"));
+    claude_md_hides_note(root) && agents.is_some() && claude != agents
+}
+
+const IMPORT_START: &str = "<!-- asqu:import-start";
+const IMPORT_END: &str = "<!-- asqu:import-end -->";
+
+/// The marked line for the top of CLAUDE.md, in the file's own line endings.
+fn import_block(nl: &str) -> String {
+    format!(
+        "{IMPORT_START} (added by `asqu setup`, so Claude Code reads Asqu's note in AGENTS.md) -->{nl}@AGENTS.md{nl}{IMPORT_END}{nl}"
+    )
+}
+
+/// CLAUDE.md's text with Asqu's line added at the top. Nothing else changes.
+fn with_import(text: &str) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    // A byte-order mark has to stay the very first thing in the file.
+    let (mark, body) = match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text),
+    };
+    let gap = if body.is_empty() { "" } else { nl };
+    format!("{mark}{}{gap}{body}", import_block(nl))
+}
+
+/// The text with Asqu's line taken out again (and whether it was there). Only the block
+/// exactly as Asqu wrote it, at the start of a line, is taken out: a line the person wrote
+/// themselves, their own text that happens to mention the marks, and a block they have
+/// edited are all left alone.
+fn without_import(text: &str) -> (String, bool) {
+    for nl in ["\r\n", "\n"] {
+        let block = import_block(nl);
+        let found = text.match_indices(&block).map(|(at, _)| at).find(|&at| {
+            let before = &text[..at];
+            before.is_empty() || before == "\u{feff}" || before.ends_with('\n')
+        });
+        if let Some(at) = found {
+            // The blank line Asqu put after it goes too.
+            let after = &text[at + block.len()..];
+            let after = after.strip_prefix(nl).unwrap_or(after);
+            return (format!("{}{after}", &text[..at]), true);
+        }
+    }
+    (text.to_string(), false)
 }
 
 /// Whether AGENTS.md carries Asqu's note, and this version of it.
@@ -107,6 +163,8 @@ pub struct Planned {
     pub file: &'static str,
     pub exists: bool,
     pub up_to_date: bool,
+    /// Not the note itself: the one line in CLAUDE.md that pulls AGENTS.md in.
+    pub import: bool,
 }
 
 /// What `apply` would do to each file.
@@ -119,8 +177,10 @@ pub fn plan(root: &Path) -> Vec<Planned> {
                 file,
                 exists: text.is_some(),
                 up_to_date: text.as_deref().is_some_and(|t| t.contains(NOTE.trim_end())),
+                import: false,
             }
         })
+        .chain(needs_import(root).then_some(Planned { file: "CLAUDE.md", exists: true, up_to_date: false, import: true }))
         .collect()
 }
 
@@ -164,6 +224,12 @@ pub fn apply(root: &Path) -> Result<Vec<&'static str>> {
             fs::write(&path, text)?;
         }
     }
+    if needs_import(root) {
+        if let Some(path) = resolve(root, "CLAUDE.md") {
+            let current = fs::read_to_string(&path)?;
+            fs::write(&path, with_import(&current))?;
+        }
+    }
     Ok(skipped)
 }
 
@@ -179,11 +245,14 @@ pub fn remove(root: &Path) -> Result<Vec<(&'static str, bool)>> {
             done.push((file, false));
             continue;
         };
-        let (rest, had) = without_note(&current);
+        let (rest, had_note) = without_note(&current);
+        let (rest, had_import) = if file == "CLAUDE.md" { without_import(&rest) } else { (rest, false) };
+        let had = had_note || had_import;
         if had {
-            // Only delete a plain file of our own; never a link or a link's target.
+            // Only delete a plain file of our own; never a link or a link's target, and
+            // never a CLAUDE.md, which was the person's before Asqu added its line.
             let is_link = fs::symlink_metadata(root.join(file)).is_ok_and(|m| m.file_type().is_symlink());
-            if rest.trim().is_empty() && !is_link {
+            if rest.trim().is_empty() && !is_link && !had_import {
                 fs::remove_file(&path)?;
             } else {
                 fs::write(&path, rest)?;

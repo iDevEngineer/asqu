@@ -585,10 +585,16 @@ fn remove_command(dry_run: bool) -> Result<()> {
         }
     }
     // Only once the history has moved: if that failed, nothing at all was changed.
-    for (file, changed) in asqu::setup::remove(&root).unwrap_or_default() {
-        if changed {
-            println!("Removed Asqu's notes from {file}.");
+    match asqu::setup::remove(&root) {
+        Ok(files) => {
+            for (file, changed) in files {
+                if changed {
+                    println!("Removed Asqu's notes from {file}.");
+                }
+            }
         }
+        // Said, not hidden: the person then knows a note is still in one of these files.
+        Err(e) => eprintln!("asqu: couldn't take Asqu's notes out of AGENTS.md, CLAUDE.md or CLAUDE.local.md: {e:#}. Run `asqu setup --remove` here to finish."),
     }
     for file in asqu::aitools::remove_all(&root).unwrap_or_default() {
         println!("Removed Asqu's hooks from {}.", file.strip_prefix(&root).unwrap_or(&file).display());
@@ -735,7 +741,6 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
         && !matches!(asqu::backup::last_result(root), asqu::backup::Last::Ok);
     if note.iter().all(|p| p.up_to_date) && tool_plans.iter().all(|p| p.up_to_date) && !background && !backup {
         println!("Already set up.");
-        claude_md_hint(root);
         println!("{}", asqu::recording::check(root).block());
         if failed {
             anyhow::bail!("some steps couldn't be done (see above)");
@@ -744,7 +749,15 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
     }
     println!("So that everything in this project is recorded, Asqu will:");
     for p in &note {
-        let what = if p.up_to_date { "already up to date" } else if p.exists { "add a short note (nothing else changes)" } else { "create it with a short note" };
+        let what = if p.import {
+            "add the line @AGENTS.md at the top, so Claude Code reads the note (nothing else changes)"
+        } else if p.up_to_date {
+            "already up to date"
+        } else if p.exists {
+            "add a short note (nothing else changes)"
+        } else {
+            "create it with a short note"
+        };
         println!("  {:<34} {what}", p.file);
     }
     for p in &tool_plans {
@@ -784,7 +797,7 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
                 println!("Skipped {file}: it's a link to a file outside this project, so Asqu won't change it.");
             }
         }
-        Err(e) => fail("write the note for AI tools to AGENTS.md", e),
+        Err(e) => fail("write the note for AI tools (AGENTS.md, and the line in CLAUDE.md if there is one)", e),
     }
     for p in tool_plans.iter().filter(|p| !p.up_to_date) {
         match aitools::apply(root, p.tool) {
@@ -832,7 +845,6 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
             );
         }
     }
-    claude_md_hint(root);
     println!();
     println!("{}", asqu::recording::check(root).block());
     println!("Undo all of this any time with `asqu setup --remove`.");
@@ -911,14 +923,6 @@ fn service_command(settle: u64) -> Result<()> {
         // Otherwise nothing: a history taken out (`asqu remove`) is never started again.
         Ok(())
     })
-}
-
-fn claude_md_hint(root: &std::path::Path) {
-    if asqu::setup::claude_md_hides_note(root) {
-        println!();
-        println!("Note: this project has a CLAUDE.md, so Claude Code reads that instead of AGENTS.md.");
-        println!("To include it, add this line to the top of CLAUDE.md:  @AGENTS.md");
-    }
 }
 
 /// The named Try, or the one whose folder we're in.

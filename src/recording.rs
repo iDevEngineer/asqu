@@ -230,7 +230,7 @@ pub fn check(root: &Path) -> Recording {
             what: "Claude Code sees the note".into(),
             short: "Claude Code seeing the note".into(),
             why_off: Some("it reads CLAUDE.md, which doesn't include AGENTS.md".into()),
-            fix: Some("add the line @AGENTS.md to the top of CLAUDE.md".into()),
+            fix: Some("asqu setup (it adds the line @AGENTS.md to the top of CLAUDE.md)".into()),
             saving: true,
         });
     }
