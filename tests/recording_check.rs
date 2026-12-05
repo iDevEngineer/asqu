@@ -134,6 +134,33 @@ fn status_shows_each_thing_off_then_one_line_when_all_is_on() {
     assert!(out.contains("Recording: all on") && !out.contains("  off "), "{out}");
 }
 
+#[test]
+fn the_backup_line_names_the_place_once_one_is_linked() {
+    let e = env();
+    ok(&e.project, &e.home, &["save", "-w", "Start"]);
+    assert!(line_for(&ok(&e.project, &e.home, &["status"]), "Backed up").contains("another place"));
+    let backups = e.home.parent().unwrap().join("my backups");
+    fs::create_dir_all(&backups).unwrap();
+    let linked = cmd(&e.project, &e.home, &["link", backups.to_str().unwrap()]).env("ASQU_TEST_PERSON", "1").output().unwrap();
+    assert!(linked.status.success(), "{}", String::from_utf8_lossy(&linked.stderr));
+    let out = ok(&e.project, &e.home, &["status"]);
+    let l = line_for(&out, "Backed up to");
+    assert!(l.contains("my backups") && !l.contains("another place"), "{out}");
+}
+
+#[test]
+fn setup_mentions_the_path_only_when_asqu_isnt_on_it() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_asqu")).parent().unwrap();
+    for (path, expect) in [(bin.to_path_buf(), false), (PathBuf::from("nowhere-at-all"), true)] {
+        let e = env();
+        fs::create_dir_all(e.project.join(".claude")).unwrap();
+        let o = cmd(&e.project, &e.home, &["setup", "--yes", "--no-background"]).env("PATH", &path).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && out.contains("Start a new session in each AI tool"), "{out}");
+        assert_eq!(out.contains("isn't on your PATH"), expect, "{out}");
+    }
+}
+
 // 3
 #[test]
 fn status_follows_the_watcher_starting_and_stopping() {

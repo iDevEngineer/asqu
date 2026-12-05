@@ -282,7 +282,11 @@ pub fn check(root: &Path) -> Recording {
     items.push(Item {
         key: "backup".into(),
         on,
-        what: "Backed up to another place".into(),
+        // Says where, when a place is linked: "another place" tells the person nothing.
+        what: match crate::backup::place_names(root).as_slice() {
+            [] => "Backed up to another place".into(),
+            names => format!("Backed up to {}", names.join(" and ")),
+        },
         short: "backup".into(),
         why_off,
         fix,

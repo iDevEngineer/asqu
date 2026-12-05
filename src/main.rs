@@ -823,7 +823,14 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
         }
     }
     if !tool_plans.is_empty() {
-        println!("Start a new session in each AI tool to pick up its hooks. (They run `asqu`, so it needs to be on your PATH, as the installer sets up.)");
+        println!("Start a new session in each AI tool to pick up its hooks.");
+        // Only worth saying when it would go wrong: the hooks run `asqu` by name.
+        if !asqu::platform::on_path(asqu::platform::exe_name()) {
+            println!(
+                "The hooks run `asqu` by name, and it isn't on your PATH (the list of folders your terminal looks in \
+                 for programs), so they won't work yet. Install Asqu with its installer or Homebrew, or add its folder to your PATH."
+            );
+        }
     }
     claude_md_hint(root);
     println!();

@@ -124,6 +124,11 @@ pub fn exe_name() -> &'static str {
     }
 }
 
+/// True if a program of this name is in one of the folders on the PATH.
+pub fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|dir| dir.join(program).is_file()))
+}
+
 /// Asks the person at the keyboard to confirm something only they may decide (approving a
 /// risky change, trusting a check command, sending the history to a backup place).
 ///

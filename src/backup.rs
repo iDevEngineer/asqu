@@ -845,6 +845,14 @@ pub fn last_result(root: &Path) -> Last {
     Last::Ok
 }
 
+/// Every linked place by the name people know it by ("iCloud Drive › Asqu", "the Hub at
+/// asquhub.com"), for the recording check.
+pub fn place_names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = places(root).iter().map(Place::display).collect();
+    names.extend(crate::hub::link(root).map(|l| format!("the Hub at {}", crate::hub::hub_name(&l.hub))));
+    names
+}
+
 /// One line per linked place, for `asqu status`: "Backed up 2 minutes ago to …".
 pub fn status_lines(root: &Path) -> Vec<String> {
     let state = read_state(root);
