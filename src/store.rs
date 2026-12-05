@@ -1952,13 +1952,15 @@ pub(crate) fn write_file_safely(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_file_name(format!(".asqu-write-{}.tmp", hash::hex(&r)));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = (|| -> Result<()> {
-        f.write_all(data)?;
-        // A file replaced keeps who may read it (a settings file only its owner may read, say).
+        // A file replaced keeps who may read it (a settings file only its owner may read,
+        // say). Set while the new file is still empty, so its contents are never readable
+        // by more people than before, even for a moment.
         if let Ok(old) = fs::symlink_metadata(path) {
             if old.file_type().is_file() {
                 f.set_permissions(old.permissions())?;
             }
         }
+        f.write_all(data)?;
         drop(f);
         fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
