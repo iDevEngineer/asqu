@@ -9,12 +9,11 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 fn asqu(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_asqu"))
+    Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)
         .env("ASQU_AUTO_BACKUP", "0")
-            .env("ASQU_TEST_PERSON", "1") // tests back up explicitly
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
         .output()
@@ -195,7 +194,7 @@ fn open_tries_in_a_backup_are_set_aside_until_the_person_brings_them_back() {
         .current_dir(&new)
         .env("ASQU_HOME", &home)
         .env("ASQU_AUTO_BACKUP", "0")
-        .env_remove("ASQU_TEST_PERSON")
+        .env("ASQU_TEST_PERSON", "1") // no environment variable can approve a restore
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -562,12 +561,11 @@ fn cloud_backup_and_restore() {
     let p = project(t.path());
     let (endpoint, objects) = fake_s3();
     let with_keys = |dir: &Path, home: &Path, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_asqu"))
+        Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
             .args(args)
             .current_dir(dir)
             .env("ASQU_HOME", home)
             .env("ASQU_AUTO_BACKUP", "0")
-            .env("ASQU_TEST_PERSON", "1")
             .env("ASQU_S3_ACCESS_KEY_ID", "test-id")
             .env("ASQU_S3_SECRET_ACCESS_KEY", "test-secret")
             .output()
@@ -606,4 +604,17 @@ fn cloud_backup_and_restore() {
     assert!(out.contains("history up to #2"), "{out}");
     assert_eq!(fs::read_to_string(to.join("index.html")).unwrap(), "<h1>Cloud v2</h1>");
     assert_eq!(fs::read(to.join("big.bin")).unwrap().len(), 1_500_000);
+}
+
+#[test]
+fn approving_a_destination_never_creates_it_or_hides_the_cloud_host() {
+    use asqu::backup::Place;
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("new").join("backups");
+    let place = Place::for_approval(destination.to_str().unwrap(), None, None).unwrap();
+    assert!(!destination.exists());
+    place.prepare_approved_folder().unwrap();
+    assert_eq!(place, Place::Folder(destination.canonicalize().unwrap()));
+    let cloud = Place::for_approval("s3://example/versions", Some("https://storage.example.org"), None).unwrap();
+    assert_eq!(cloud.approval_label(), "s3://example/versions at https://storage.example.org");
 }

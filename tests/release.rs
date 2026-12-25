@@ -5,11 +5,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn asqu(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)
-        .env("ASQU_TEST_PERSON", "1")
         .env("ASQU_AUTO_UPDATE", "0")
         .env("ASQU_AUTO_BACKUP", "0")
         .output()

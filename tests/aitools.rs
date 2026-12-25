@@ -98,7 +98,7 @@ fn setup_on_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_asqu"))
+        let o = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
             .args(args)
             .current_dir(dir.path())
             .env("ASQU_HOME", home.path())

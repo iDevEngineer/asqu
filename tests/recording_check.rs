@@ -26,7 +26,16 @@ fn env() -> Env {
 }
 
 fn cmd(dir: &Path, home: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_asqu"));
+    let bin = if args.first() == Some(&"setup") { env!("CARGO_BIN_EXE_asqu-test-person") } else { env!("CARGO_BIN_EXE_asqu") };
+    command(bin, dir, home, args)
+}
+
+fn person(dir: &Path, home: &Path, args: &[&str]) -> Command {
+    command(env!("CARGO_BIN_EXE_asqu-test-person"), dir, home, args)
+}
+
+fn command(bin: &str, dir: &Path, home: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(bin);
     c.args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)
@@ -39,7 +48,6 @@ fn cmd(dir: &Path, home: &Path, args: &[&str]) -> Command {
         // run that copy directly, as on Mac and Linux, so they can watch and stop it.
         .env("ASQU_HELPER_CHILD", "1")
         .env_remove("ASQU_SERVICE_FOR_REAL")
-        .env_remove("ASQU_TEST_PERSON")
         .stdin(Stdio::null());
     c
 }
@@ -126,12 +134,39 @@ fn status_shows_each_thing_off_then_one_line_when_all_is_on() {
     ok(&e.project, &e.home, &["setup", "--yes", "--no-background"]);
     let backups = e.home.parent().unwrap().join("backups");
     fs::create_dir_all(&backups).unwrap();
-    let linked = cmd(&e.project, &e.home, &["link", backups.to_str().unwrap()]).env("ASQU_TEST_PERSON", "1").output().unwrap();
+    let linked = person(&e.project, &e.home, &["link", backups.to_str().unwrap()]).output().unwrap();
     assert!(linked.status.success(), "{}", String::from_utf8_lossy(&linked.stderr));
     let _watch = Running(cmd(&e.project, &e.home, &["watch"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
     wait_for("the watcher", || e.project.join(".asqu/watching").is_file());
     let out = ok(&e.project, &e.home, &["status"]);
     assert!(out.contains("Recording: all on") && !out.contains("  off "), "{out}");
+}
+
+#[test]
+fn the_backup_line_names_the_place_once_one_is_linked() {
+    let e = env();
+    ok(&e.project, &e.home, &["save", "-w", "Start"]);
+    assert!(line_for(&ok(&e.project, &e.home, &["status"]), "Backed up").contains("another place"));
+    let backups = e.home.parent().unwrap().join("my backups");
+    fs::create_dir_all(&backups).unwrap();
+    let linked = person(&e.project, &e.home, &["link", backups.to_str().unwrap()]).output().unwrap();
+    assert!(linked.status.success(), "{}", String::from_utf8_lossy(&linked.stderr));
+    let out = ok(&e.project, &e.home, &["status"]);
+    let l = line_for(&out, "Backed up to");
+    assert!(l.contains("my backups") && !l.contains("another place"), "{out}");
+}
+
+#[test]
+fn setup_mentions_the_path_only_when_asqu_isnt_on_it() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_asqu")).parent().unwrap();
+    for (path, expect) in [(bin.to_path_buf(), false), (PathBuf::from("nowhere-at-all"), true)] {
+        let e = env();
+        fs::create_dir_all(e.project.join(".claude")).unwrap();
+        let o = cmd(&e.project, &e.home, &["setup", "--yes", "--no-background"]).env("PATH", &path).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && out.contains("Start a new session in each AI tool"), "{out}");
+        assert_eq!(out.contains("isn't on your PATH"), expect, "{out}");
+    }
 }
 
 // 3
@@ -222,7 +257,7 @@ fn setup_remove_and_asqu_remove_take_projects_off_and_the_last_removes_the_helpe
     assert_eq!(helper_list(&e.home).len(), 1);
     assert_eq!(helper_files(&e.home).len(), 1, "still needed for the other project");
 
-    let removed = cmd(&other, &e.home, &["remove"]).env("ASQU_TEST_PERSON", "1").output().unwrap();
+    let removed = person(&other, &e.home, &["remove"]).output().unwrap();
     let text = String::from_utf8_lossy(&removed.stdout).to_string();
     assert!(removed.status.success() && text.contains("no longer saves this folder"), "{text}");
     assert!(helper_list(&e.home).is_empty());
@@ -347,7 +382,12 @@ fn a_note_in_claude_local_md_counts_and_setup_remove_takes_it_out() {
     fs::write(e.project.join("CLAUDE.md"), "# Team rules\n").unwrap();
     ok(&e.project, &e.home, &["setup", "--yes", "--no-background"]);
     let out = ok(&e.project, &e.home, &["status"]);
-    assert!(line_for(&out, "Claude Code sees the note").trim_start().starts_with("off"), "{out}");
+    assert!(!out.contains("Claude Code sees the note"), "setup added the line to CLAUDE.md: {out}");
+    // The person takes the line out again: said as off, with setup as the fix.
+    fs::write(e.project.join("CLAUDE.md"), "# Team rules\n").unwrap();
+    let out = ok(&e.project, &e.home, &["status"]);
+    let l = line_for(&out, "Claude Code sees the note");
+    assert!(l.trim_start().starts_with("off") && l.contains("asqu setup"), "{out}");
 
     // An AI tool copied the note into CLAUDE.local.md by itself.
     let agents = fs::read_to_string(e.project.join("AGENTS.md")).unwrap();
@@ -357,7 +397,7 @@ fn a_note_in_claude_local_md_counts_and_setup_remove_takes_it_out() {
 
     ok(&e.project, &e.home, &["setup", "--remove", "--yes"]);
     assert_eq!(fs::read_to_string(e.project.join("CLAUDE.local.md")).unwrap(), "# Mine\n");
-    assert_eq!(fs::read_to_string(e.project.join("CLAUDE.md")).unwrap(), "# Team rules\n", "CLAUDE.md never changed");
+    assert_eq!(fs::read_to_string(e.project.join("CLAUDE.md")).unwrap(), "# Team rules\n", "CLAUDE.md left as the person had it");
 }
 
 #[test]
@@ -412,7 +452,7 @@ fn asqu_remove_while_the_helper_runs_doesnt_start_a_new_history() {
         cmd(&e.project, &e.home, &["watch", "--service", "--settle", "1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(),
     );
     wait_for("the helper", || e.project.join(".asqu/watching").is_file());
-    let removed = cmd(&e.project, &e.home, &["remove"]).env("ASQU_TEST_PERSON", "1").output().unwrap();
+    let removed = person(&e.project, &e.home, &["remove"]).output().unwrap();
     assert!(removed.status.success(), "{}", String::from_utf8_lossy(&removed.stderr));
     fs::write(e.project.join("app.js"), "edited after remove").unwrap();
     std::thread::sleep(Duration::from_secs(3));
@@ -567,8 +607,7 @@ fn the_helper_picks_up_a_new_worktree_try_and_waits_out_a_keep() {
     ok(&e.project, &e.home, &["save", "-w", "A slow check"]);
     let name = "fast";
     let keep = Running(
-        cmd(&e.project, &e.home, &["try", "keep", name, "--trust-check", "--yes"])
-            .env("ASQU_TEST_PERSON", "1") // allowing a check is the person's to do
+        person(&e.project, &e.home, &["try", "keep", name, "--trust-check", "--yes"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -620,8 +659,7 @@ fn a_stopped_keep_survives_the_daily_tidy() {
     fs::write(e.project.join("asqu.toml"), format!("check = {check:?}\n")).unwrap();
     ok(&e.project, &e.home, &["save", "-w", "A slow check"]);
     let keep = Running(
-        cmd(&e.project, &e.home, &["try", "keep", "x", "--trust-check", "--yes"])
-            .env("ASQU_TEST_PERSON", "1")
+        person(&e.project, &e.home, &["try", "keep", "x", "--trust-check", "--yes"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

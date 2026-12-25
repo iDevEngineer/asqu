@@ -230,7 +230,7 @@ pub fn check(root: &Path) -> Recording {
             what: "Claude Code sees the note".into(),
             short: "Claude Code seeing the note".into(),
             why_off: Some("it reads CLAUDE.md, which doesn't include AGENTS.md".into()),
-            fix: Some("add the line @AGENTS.md to the top of CLAUDE.md".into()),
+            fix: Some("asqu setup (it adds the line @AGENTS.md to the top of CLAUDE.md)".into()),
             saving: true,
         });
     }
@@ -282,7 +282,11 @@ pub fn check(root: &Path) -> Recording {
     items.push(Item {
         key: "backup".into(),
         on,
-        what: "Backed up to another place".into(),
+        // Says where, when a place is linked: "another place" tells the person nothing.
+        what: match crate::backup::place_names(root).as_slice() {
+            [] => "Backed up to another place".into(),
+            names => format!("Backed up to {}", names.join(" and ")),
+        },
         short: "backup".into(),
         why_off,
         fix,

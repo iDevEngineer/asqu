@@ -10,6 +10,8 @@ pub mod decide;
 pub mod event;
 pub mod describe;
 pub mod receipt;
+mod popup;
+mod recommendation;
 pub mod recording;
 pub mod risk;
 pub mod run;

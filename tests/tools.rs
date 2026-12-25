@@ -19,7 +19,7 @@ fn definitions_export_in_both_formats() {
         ["asqu_status", "asqu_log", "asqu_save", "asqu_set_intent", "asqu_undo", "asqu_back",
          "asqu_mark", "asqu_show", "asqu_summary",
          "asqu_try_start", "asqu_try_list", "asqu_try_keep", "asqu_try_toss", "asqu_try_reopen", "asqu_try_compare",
-         "asqu_try_update", "asqu_brief", "asqu_note"]
+         "asqu_try_update", "asqu_brief", "asqu_note", "asqu_try_recommend", "asqu_try_ask"]
     );
     assert_eq!(openai[0]["type"], "function");
     assert_eq!(openai[5]["function"]["parameters"]["required"][0], "when");
@@ -27,6 +27,16 @@ fn definitions_export_in_both_formats() {
     let anthropic = tools::export("anthropic").unwrap();
     assert_eq!(anthropic[4]["name"], "asqu_undo");
     assert!(anthropic[4]["input_schema"]["properties"]["steps"].is_object());
+    let advice = &anthropic[18];
+    let ask = anthropic.as_array().unwrap().last().unwrap();
+    assert_eq!(ask["name"], "asqu_try_ask");
+    assert_eq!(ask["input_schema"]["required"], json!(["name", "fingerprint"]));
+    assert_eq!(ask["input_schema"]["additionalProperties"], false);
+    for flag in ["approve", "trust_check", "skip_check", "answer", "verified"] {
+        assert!(ask["input_schema"]["properties"].get(flag).is_none());
+    }
+    assert_eq!(advice["name"], "asqu_try_recommend");
+    assert_eq!(advice["input_schema"]["required"], json!(["name", "fingerprint", "question", "choice", "why"]));
     assert!(tools::export("nonsense").is_err());
 }
 

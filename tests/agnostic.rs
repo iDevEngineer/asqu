@@ -15,7 +15,7 @@ fn own_folder() -> &'static Path {
 }
 
 fn asqu(dir: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let out = Command::new(if args.first() == Some(&"setup") { env!("CARGO_BIN_EXE_asqu-test-person") } else { env!("CARGO_BIN_EXE_asqu") })
         .args(args)
         .current_dir(dir)
         // One per project folder, so tests running at once don't share the helper's list.
@@ -163,15 +163,62 @@ fn setup_adds_a_marked_note_and_keeps_everything_else() {
 }
 
 #[test]
-fn setup_explains_when_a_claude_md_hides_agents_md() {
+fn setup_adds_one_marked_line_to_a_claude_md_and_takes_it_out_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("CLAUDE.md"), "# Claude rules\n").unwrap();
-    let (_, out) = asqu(root, &["setup", "--yes"]);
-    assert!(out.contains("@AGENTS.md"), "{out}");
-    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "# Claude rules\n", "CLAUDE.md is never changed");
+    // Run by a program, without the person's yes: refused, and nothing changes.
+    asqu(root, &["setup"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "# Claude rules\n", "nothing changes before a yes");
 
-    fs::write(root.join("CLAUDE.md"), "@AGENTS.md\n# Claude rules\n").unwrap();
-    let (_, out) = asqu(root, &["setup", "--yes"]);
-    assert!(!out.contains("Note:"), "no hint once CLAUDE.md pulls AGENTS.md in: {out}");
+    let (code, out) = asqu(root, &["setup", "--yes", "--no-background"]);
+    assert!(code == 0 && !out.contains("Claude Code sees the note") && !out.contains("Note:"), "{out}");
+    assert!(out.contains("add the line @AGENTS.md at the top"), "the plan says so: {out}");
+    let text = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+    assert!(text.starts_with("<!-- asqu:import-start") && text.contains("\n@AGENTS.md\n"), "{text}");
+    assert!(text.ends_with("-->\n\n# Claude rules\n"), "the person's own text is kept as it was: {text}");
+
+    // Again: nothing more is added.
+    asqu(root, &["setup", "--yes", "--no-background"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), text);
+
+    asqu(root, &["setup", "--remove", "--yes"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "# Claude rules\n", "removed cleanly");
+}
+
+#[test]
+fn a_claude_md_line_the_person_wrote_is_never_added_to_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let own = "@AGENTS.md\r\n# Claude rules\r\n";
+    fs::write(root.join("CLAUDE.md"), own).unwrap();
+    let (_, out) = asqu(root, &["setup", "--yes", "--no-background"]);
+    assert!(!out.contains("add the line"), "{out}");
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), own);
+    asqu(root, &["setup", "--remove", "--yes"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), own);
+
+    // Windows line endings and an empty file are kept as they are, around Asqu's line.
+    fs::write(root.join("CLAUDE.md"), "# Rules\r\n").unwrap();
+    asqu(root, &["setup", "--yes", "--no-background"]);
+    let text = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+    assert!(text.contains("-->\r\n@AGENTS.md\r\n") && text.ends_with("-->\r\n\r\n# Rules\r\n"), "{text:?}");
+    asqu(root, &["setup", "--remove", "--yes"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "# Rules\r\n");
+    // The person's own text that mentions Asqu's marks is never cut out, and a byte-order
+    // mark stays first.
+    let doc = "\u{feff}# Doc\nAsqu adds `<!-- asqu:import-start ... -->`\nKEEP ME\nand `<!-- asqu:import-end -->` lines.\n\n\n";
+    fs::write(root.join("CLAUDE.md"), doc).unwrap();
+    asqu(root, &["setup", "--yes", "--no-background"]);
+    let text = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+    assert!(text.starts_with("\u{feff}<!-- asqu:import-start (added") && text.contains("KEEP ME"), "{text:?}");
+    asqu(root, &["setup", "--remove", "--yes"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), doc);
+    asqu(root, &["setup", "--remove", "--yes"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), doc, "a second remove changes nothing");
+
+    fs::write(root.join("CLAUDE.md"), "").unwrap();
+    asqu(root, &["setup", "--yes", "--no-background"]);
+    asqu(root, &["setup", "--remove", "--yes"]);
+    assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "", "an empty CLAUDE.md is the person's too: not deleted");
 }

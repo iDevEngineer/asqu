@@ -48,7 +48,7 @@
   .welcome ul { margin: 8px 0 0; padding-left: 20px; }
   .welcome code { font: 13px ui-monospace, Menlo, monospace; }
   .ask input { flex: 1; min-width: 0; font: inherit; border: none; background: transparent; color: var(--ink); padding: 6px 8px; outline: none; }
-  .question { padding: 14px 16px; border-left: 4px solid var(--warn); margin-bottom: 10px; }
+  .question { padding: 14px 16px; border-left: 4px solid var(--warn); margin-bottom: 10px; overflow-wrap: anywhere; }
   .question p { margin: 0 0 10px; }
   .question .btns { display: flex; gap: 8px; flex-wrap: wrap; }
   .row { padding: 12px 16px; border-top: 1px solid var(--line); }
@@ -124,6 +124,12 @@
   .choice { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
   .choice button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
   .question .btns.end { margin-top: 14px; }
+  .question .recommendation { margin: 0 0 12px; padding: 12px 14px; border-radius: 8px; background: var(--accent-soft); }
+  .question .recommendation.caution { background: var(--warn-soft); }
+  .question .recommendation strong { display: block; margin-bottom: 4px; }
+  .question details { margin-top: 12px; }
+  .question summary { cursor: pointer; font-size: 14px; color: var(--muted); }
+  .question details p { margin-top: 8px; }
   @media (max-width: 560px) { .meta { display: none; } .detail { margin-left: 0; } .sides { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -341,7 +347,8 @@ function renderQuestions() {
   $("questions").replaceChildren(...[...questions.entries()].map(([name, q], i) => {
     const id = "q-" + i;
     return el("div", { class: "card question", tabindex: "-1", "data-name": name, "aria-labelledby": id },
-      el("p", { id }, q.text), q.body || null, el("div", { class: "btns" + (q.body ? " end" : "") }, ...q.buttons));
+      el("p", { id }, q.text), q.body || null, el("div", { class: "btns" + (q.body ? " end" : "") }, ...q.buttons),
+      q.more || null);
   }));
 }
 
@@ -455,30 +462,71 @@ function renderComparison() {
 
 $("compare").onclick = () => compare();
 
+function recommendation(note, action) {
+  if (!note) return el("p", {}, "There’s no AI recommendation for this version. If you’re unsure, leave it separate for now.");
+  const proceed = note.choice === "proceed";
+  return el("aside", { class: proceed ? "recommendation" : "recommendation caution" },
+    el("strong", {}, "Your AI recommends " + (proceed ? action : "leaving this separate")),
+    note.why);
+}
+
+function leaveSeparate(name, primary = false) {
+  return el("button", { class: primary ? "primary" : "", onclick: () => {
+    questions.delete(name); renderQuestions(); afterQuestion();
+    toast(`“${name}” is still separate. You can come back to it later.`);
+  } }, "Leave separate");
+}
+
+function skipOption(name, opts) {
+  return el("details", {}, el("summary", {}, "Other options"),
+    el("p", {}, "You can add these changes without a passing check. Problems could go unnoticed."),
+    el("button", { onclick: () => keep(name, { ...opts, skip_check: true }) }, "Keep without checking"));
+}
+
 async function keep(name, opts = {}) {
   let showQuestion = false;
   const hadQuestion = questions.has(name);
   try {
     const r = await api("/ui/keep", { name, ...opts });
     questions.delete(name);
+    const proceed = r.recommendation?.choice === "proceed";
     if (r.kept) {
       toast(r.saved_as ? `Kept “${name}” as #${r.saved_as} (${r.risk} risk).` : `Closed “${name}”: nothing from it was added.`);
     } else if (r.reason === "needs_approval") {
-      questions.set(name, { text: `Keeping “${name}” is high risk: ${r.risk.join("; ")}. Keep it anyway?`, buttons: [
-        el("button", { class: "primary", onclick: () => keep(name, { ...opts, approve: true, fingerprint: r.fingerprint }) }, "Yes, keep it"),
-        el("button", { onclick: () => { questions.delete(name); renderQuestions(); afterQuestion(); } }, "Not now")] });
+      questions.set(name, {
+        text: el("strong", {}, `Keeping “${name}” is high risk. Go ahead?`),
+        body: el("div", {},
+          recommendation(r.recommendation, "keeping these changes"),
+          el("ul", {}, ...r.risk.map(reason => el("li", {}, reason)))),
+        buttons: [
+          el("button", { class: proceed ? "primary" : "", onclick: () => keep(name, { ...opts, approve: true, fingerprint: r.fingerprint }) }, "Yes, keep it"),
+          leaveSeparate(name, !proceed)]
+      });
     } else if (r.reason === "clash") {
       questions.set(name, clashQuestion(name, r, opts));
       showQuestion = true;
     } else if (r.reason === "check_needs_trust") {
-      questions.set(name, { text: `This project wants to run “${r.command}” as its check before keeping “${name}”. Only allow it if you trust this project.`, buttons: [
-        el("button", { class: "primary", onclick: () => keep(name, { ...opts, trust_check: true, fingerprint: r.fingerprint }) }, "Allow and run it"),
-        el("button", { onclick: () => keep(name, { ...opts, skip_check: true }) }, "Keep without checking"),
-        el("button", { onclick: () => { questions.delete(name); renderQuestions(); afterQuestion(); } }, "Not now")] });
+      questions.set(name, {
+        text: el("strong", {}, `Run the check for “${name}”?`),
+        body: el("div", {},
+          recommendation(r.recommendation, "running the check"),
+          el("p", {}, "If the check passes, Asqu will add the changes to your main project. If it fails, they’ll stay separate."),
+          el("p", {}, "Only let projects you trust run code on your computer. Asqu can run this command again for this project without asking, even if the code changes."),
+          el("div", { class: "count" }, "Asqu runs this for you"),
+          el("pre", { class: "out cmd" }, r.command)),
+        buttons: [
+          el("button", { class: proceed ? "primary" : "", onclick: () => keep(name, { ...opts, trust_check: true, fingerprint: r.fingerprint }) }, "Allow and check"),
+          leaveSeparate(name, !proceed)],
+        more: skipOption(name, opts)
+      });
     } else if (r.reason === "check_failed") {
-      questions.set(name, { text: `The check (${r.check}) failed for “${name}”, so nothing was kept. Fix it in the Try, then keep again.`, buttons: [
-        el("button", { onclick: () => keep(name, opts) }, "Check again"),
-        el("button", { onclick: () => keep(name, { ...opts, skip_check: true }) }, "Keep without checking")] });
+      questions.set(name, {
+        text: `The check failed. “${name}” is still separate.`,
+        body: el("div", {}, el("p", {}, "Your AI can investigate and fix the problem before you try again."),
+          el("pre", { class: "out cmd" }, r.check)),
+        buttons: [leaveSeparate(name), el("button", { onclick: () => keep(name, opts) }, "Check again")],
+        more: skipOption(name, opts)
+      });
     }
     renderQuestions(); await refresh(); // the page as it now is, so focus lands on something shown
     const card = [...document.querySelectorAll("#questions .question")].find((c) => c.dataset.name === name);

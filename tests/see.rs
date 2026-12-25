@@ -70,7 +70,10 @@ const SECRET: &str = "test-person-secret";
 fn start_server(root: &std::path::Path) -> SocketAddr {
     let (tx, rx) = mpsc::channel();
     let root = root.to_path_buf();
-    std::thread::spawn(move || asqu::serve::serve(&root, 0, "tester", Some(SECRET), None, |a| tx.send(a).unwrap()));
+    std::thread::spawn(move || {
+        asqu::platform::set_test_device(|_| Ok(()));
+        asqu::serve::serve(&root, 0, "tester", Some(SECRET), None, |a| tx.send(a).unwrap())
+    });
     rx.recv_timeout(Duration::from_secs(5)).unwrap()
 }
 
@@ -110,6 +113,11 @@ fn the_view_loads_and_only_a_person_can_approve_high_risk() {
     let (_, body) = http(addr, "POST", "/call/asqu_try_keep", &api, r#"{"name":"risky","approve":true}"#);
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["reason"], "needs_approval", "{v}");
+    let advice = v["next"].as_str().unwrap();
+    assert!(advice.contains("recommend") && advice.contains("asqu_try_ask") && !advice.contains("--yes"));
+    for button in ["Yes, keep it", "Leave separate"] {
+        assert!(advice.contains("popup") && page.contains(button));
+    }
     // …nor can a program calling the view's endpoint without the person's secret…
     assert_eq!(http(addr, "POST", "/ui/keep", &api, r#"{"name":"risky","approve":true}"#).0, 403);
     let wrong = [("Host", host.as_str()), ("X-Asqu", "1"), ("X-Asqu-Person", "guess")];
@@ -128,6 +136,125 @@ fn the_view_loads_and_only_a_person_can_approve_high_risk() {
 }
 
 #[test]
+fn asking_for_a_popup_or_recording_advice_cannot_authorize_a_check() {
+    let (dir, mut store) = project();
+    let root = dir.path();
+    fs::write(root.join("asqu.toml"), "check = 'echo first'\n").unwrap();
+    let t = store.start_try("layout", "", "t").unwrap();
+    fs::write(t.join("app.js"), "v2").unwrap();
+    drop(store);
+
+    let addr = start_server(root);
+    let host = format!("127.0.0.1:{}", addr.port());
+    let token = asqu::serve::api_token().unwrap();
+    let api = [("Host", host.as_str()), ("X-Asqu", "1"), ("X-Asqu-Token", token.as_str())];
+    let person = [("Host", host.as_str()), ("X-Asqu", "1"), ("X-Asqu-Person", SECRET)];
+    let (_, page) = http(addr, "GET", "/", &[("Host", &host)], "");
+    let (_, body) = http(addr, "POST", "/call/asqu_try_keep", &api, r#"{"name":"layout"}"#);
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let advice = first["next"].as_str().unwrap();
+    for button in ["Allow and check", "Leave separate"] {
+        assert!(advice.contains("popup") && page.contains(button));
+    }
+    assert!(page.contains("without asking, even if the code changes") && page.contains("r.command"));
+    assert!(!page.contains("Ask your AI") && page.contains("no AI recommendation for this version"));
+    let ask = json!({"name":"layout","fingerprint":first["fingerprint"]});
+    let (status, body) = http(addr, "POST", "/call/asqu_try_ask", &api, &ask.to_string());
+    assert_eq!(status, 200);
+    assert!(body.contains("recommendation_needed"), "{body}");
+    let mut forged = ask.clone();
+    forged["approve"] = json!(true);
+    assert_eq!(http(addr, "POST", "/call/asqu_try_ask", &api, &forged.to_string()).0, 400);
+    let review = json!({
+        "name":"layout", "question":"check", "fingerprint":first["fingerprint"],
+        "choice":"proceed", "why":"I checked the script. It prints a message.",
+        "approve":true, "trust_check":true, "skip_check":true
+    });
+    let (status, body) = http(addr, "POST", "/call/asqu_try_recommend", &api, &review.to_string());
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = http(addr, "POST", "/ui/keep", &person, r#"{"name":"layout"}"#);
+    let shown: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(shown["reason"], "check_needs_trust");
+    assert_eq!(shown["recommendation"], json!({"choice":"proceed", "why":review["why"]}));
+    assert_eq!(fs::read_to_string(root.join("app.js")).unwrap(), "v1");
+
+    let allow = |v: &Value| json!({"name":"layout", "trust_check":true, "fingerprint":v["fingerprint"]}).to_string();
+    assert_eq!(http(addr, "POST", "/ui/keep", &api, &allow(&first)).0, 403);
+    // A different command by the time they click must prompt again.
+    fs::write(root.join("asqu.toml"), "check = 'exit 1'\n").unwrap();
+    let (_, body) = http(addr, "POST", "/ui/keep", &person, &allow(&first));
+    let now: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(now["reason"], "check_needs_trust");
+    assert_eq!(now["command"], "exit 1");
+    assert!(now["recommendation"].is_null(), "old advice must not follow a changed command");
+    let (_, stale) = http(addr, "POST", "/call/asqu_try_ask", &api, &ask.to_string());
+    assert!(stale.contains("review_changed"), "{stale}");
+    let (_, body) = http(addr, "POST", "/ui/keep", &person, &allow(&now));
+    let failed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(failed["reason"], "check_failed");
+    assert_eq!(fs::read_to_string(root.join("app.js")).unwrap(), "v1");
+    assert_eq!(fs::read_to_string(t.join("app.js")).unwrap(), "v2");
+}
+
+#[test]
+fn recommendations_for_keeping_and_checking_are_separate_and_only_for_the_reviewed_files() {
+    let (dir, mut store) = project();
+    let root = dir.path();
+    fs::write(root.join("asqu.toml"), "check = 'echo ok'\n").unwrap();
+    let t = store.start_try("checkout", "", "t").unwrap();
+    fs::write(t.join("payments.js"), "v2").unwrap();
+    drop(store);
+
+    let review = tools::call(root, "asqu_try_keep", &json!({"name":"checkout"}), "ai").unwrap();
+    assert_eq!(review["reason"], "needs_approval");
+    assert_eq!(review["pending_check"], "echo ok");
+    assert!(review["next"].as_str().unwrap().contains("separate recommendation"));
+    let advice = |question: &str, choice: &str, why: &str| {
+        tools::call(root, "asqu_try_recommend", &json!({
+            "name":"checkout", "question":question, "choice":choice, "why":why, "fingerprint":review["fingerprint"]
+        }), "ai").unwrap();
+    };
+    advice("keep", "leave_separate", "This changes how customers are charged.");
+    advice("check", "proceed", "This only prints a message.");
+    let ask = || tools::keep_for_person(root, &json!({"name":"checkout"}), "person").unwrap();
+    let risk = ask();
+    assert_eq!(risk["recommendation"]["choice"], "leave_separate");
+    asqu::platform::set_test_device(|_| Ok(()));
+    let check = tools::keep_for_person(root, &json!({
+        "name":"checkout", "approve":true, "fingerprint":risk["fingerprint"]
+    }), "person").unwrap();
+    assert_eq!(check["reason"], "check_needs_trust");
+    assert_eq!(check["recommendation"]["choice"], "proceed");
+    assert!(!root.join("payments.js").exists());
+    fs::write(t.join("payments.js"), "v3").unwrap();
+    assert!(ask()["recommendation"].is_null());
+}
+
+#[test]
+fn advice_needs_a_real_choice_and_a_short_visible_reason() {
+    let (dir, mut store) = project();
+    let t = store.start_try("checkout", "", "t").unwrap();
+    fs::write(t.join("payments.js"), "v2").unwrap();
+    drop(store);
+    let args = json!({"name":"checkout"});
+    let prompt = tools::call(dir.path(), "asqu_try_keep", &args, "ai").unwrap();
+    let valid = json!({"name":"checkout", "question":"keep", "fingerprint":prompt["fingerprint"],
+        "choice":"leave_separate", "why":"This change affects payments."});
+    for (field, value) in [
+        ("choice", json!("approve")), ("question", json!("other")), ("name", json!("missing")),
+        ("fingerprint", json!("invalid")), ("why", json!(" ")), ("why", json!("hidden\u{202e}")),
+        ("why", json!("x".repeat(401))),
+    ] {
+        let mut bad = valid.clone();
+        bad[field] = value;
+        assert!(tools::call(dir.path(), "asqu_try_recommend", &bad, "ai").is_err(), "{bad}");
+    }
+    let view = tools::keep_for_person(dir.path(), &args, "person").unwrap();
+    assert!(view["recommendation"].is_null());
+    assert!(!dir.path().join("payments.js").exists());
+}
+
+#[test]
 fn a_reason_typed_in_the_view_labels_only_the_next_change() {
     let (dir, store) = project();
     let root = store.root().to_path_buf();
@@ -141,4 +268,66 @@ fn a_reason_typed_in_the_view_labels_only_the_next_change() {
     let log = store.log(2).unwrap();
     assert_eq!(log[1].request, "Test save");
     assert_eq!(log[0].request, "", "the next change after that has no reason");
+}
+
+#[test]
+fn even_a_valid_browser_session_cannot_approve_without_device_verification() {
+    let (dir, mut store) = project();
+    fs::write(dir.path().join("asqu.toml"), "check = 'echo never > ran.txt'").unwrap();
+    let t = store.start_try("layout", "", "test").unwrap();
+    fs::write(t.join("app.js"), "new").unwrap();
+    let risk = store.start_try("checkout", "", "test").unwrap();
+    fs::write(risk.join("payments.js"), "new").unwrap();
+    let root = store.root().to_owned();
+    drop(store);
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        asqu::platform::set_test_device(|_| anyhow::bail!("verification declined"));
+        asqu::serve::serve(&root, 0, "test", Some(SECRET), None, |a| tx.send(a).unwrap())
+    });
+    let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let person = [("Host", host.as_str()), ("X-Asqu", "1"), ("X-Asqu-Person", SECRET)];
+    let post = |path, args: Value| http(addr, "POST", path, &person, &args.to_string());
+    for (name, flag) in [("layout", "trust_check"), ("layout", "skip_check"), ("checkout", "approve")] {
+        let (status, question) = post("/ui/keep", json!({"name":name}));
+        assert_eq!(status, 200);
+        let question: Value = serde_json::from_str(&question).unwrap();
+        let (status, reply) = post("/ui/keep", json!({"name":name, (flag):true, "fingerprint":question["fingerprint"]}));
+        assert_eq!(status, 400, "{reply}");
+        assert!(reply.contains("verification declined"), "{reply}");
+    }
+    let (_, reply) = post("/ui/compare", json!({"allow_command":"echo never > ran.txt"}));
+    assert!(reply.contains("verification declined"));
+    let place = dir.path().join("unapproved");
+    for (path, args) in [("/ui/backup/link", json!({"place":place, "all":true})), ("/ui/hub/unlink", json!({}))] {
+        let (_, reply) = post(path, args);
+        assert!(reply.contains("verification declined"), "{reply}");
+    }
+    assert!(!place.exists());
+    assert!(!t.join("ran.txt").exists());
+    assert!(!dir.path().join("payments.js").exists());
+    assert_eq!(fs::read_to_string(dir.path().join("app.js")).unwrap(), "v1");
+}
+
+#[test]
+fn browser_approval_rechecks_the_version_after_device_verification() {
+    let (dir, mut store) = project();
+    let t = store.start_try("checkout", "", "test").unwrap();
+    fs::write(t.join("payments.js"), "shown").unwrap();
+    drop(store);
+    let root = dir.path();
+    let before = tools::keep_for_person(root, &json!({"name":"checkout"}), "person").unwrap();
+    asqu::platform::set_test_device(|reason| {
+        assert!(reason.contains("checkout"));
+        let root = reason.rsplit_once("  (").unwrap().1.trim_end_matches(')');
+        fs::write(std::path::Path::new(root).join(".asqu/tries/checkout/payments.js"), "changed")?;
+        Ok(())
+    });
+    let failure = tools::keep_for_person(root, &json!({
+        "name":"checkout", "approve":true, "fingerprint":before["fingerprint"]
+    }), "person").unwrap_err();
+    assert!(failure.to_string().contains("changed during verification"));
+    assert!(!root.join("payments.js").exists());
 }

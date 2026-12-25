@@ -295,13 +295,12 @@ fn a_format_6_history_is_upgraded_with_its_tries_and_a_copy_for_older_asqu() {
 
 /// Like `attempt`, as the person at the keyboard (for the steps only a person may take).
 fn person(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
-    let o = Command::new(ASQU)
+    let o = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)
         .env("ASQU_AUTO_BACKUP", "0")
         .env("ASQU_AUTO_UPDATE", "0")
-        .env("ASQU_TEST_PERSON", "1")
         .output()
         .unwrap();
     (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
@@ -1467,7 +1466,7 @@ fn only_hooks_that_record_count_as_on() {
 }
 
 fn attempt_with(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
-    let o = Command::new(ASQU)
+    let o = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)

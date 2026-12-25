@@ -13,11 +13,10 @@ const CHECK: &str = if cfg!(windows) {
 };
 
 fn asqu_env(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)
-        .env("ASQU_TEST_PERSON", "1")
         .env("ASQU_AUTO_UPDATE", "0")
         .env("ASQU_AUTO_BACKUP", "0")
         .env_remove("ASQU_RECEIPT_KEYS")

@@ -473,12 +473,11 @@ fn newer_work_on_the_hub_or_a_removed_link_keeps_saves_queued() {
     let refused = asqu(&p, &home, &["unlink", "hub"]);
     assert!(!refused.status.success() && text(&refused).contains("only the person"), "{}", text(&refused));
     assert!(fs::read_to_string(home.join("hub-links.json")).unwrap().contains(TOKEN), "still linked");
-    let by_person = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let by_person = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(["unlink", "hub"])
         .current_dir(&p)
         .env("ASQU_HOME", &home)
         .env("ASQU_AUTO_BACKUP", "0")
-        .env("ASQU_TEST_PERSON", "1")
         .output()
         .unwrap();
     assert!(ok(by_person).contains("Stopped sharing"));
@@ -886,13 +885,12 @@ fn a_folder_with_files_needs_the_person_and_nothing_there_is_overwritten() {
     assert_eq!(hub.lock().unwrap().collects, 0);
 
     // The person says yes.
-    let o = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let o = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(["link", "hub", "--hub", &addr, "--project", PROJECT])
         .current_dir(&p)
         .env("ASQU_HOME", &home)
         .env("ASQU_AUTO_BACKUP", "0")
         .env("ASQU_NO_BROWSER", "1")
-        .env("ASQU_TEST_PERSON", "1")
         .output()
         .unwrap();
     let out = ok(o);
@@ -1331,13 +1329,12 @@ fn hub_next(hub: &Shared, changes: &[(&str, &str)], message: &str) {
 
 /// `asqu` with the person at the keyboard saying yes (test and development builds only).
 fn as_person(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_asqu"))
+    Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
         .args(args)
         .current_dir(dir)
         .env("ASQU_HOME", home)
         .env("ASQU_AUTO_BACKUP", "0")
         .env("ASQU_NO_BROWSER", "1")
-        .env("ASQU_TEST_PERSON", "1")
         .env_remove("ASQU_AGENT")
         .output()
         .unwrap()
