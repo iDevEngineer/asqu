@@ -38,7 +38,7 @@ enum Command {
     /// Switch on everything that records this project (asks first): the note for AI tools,
     /// their hooks, and saving other changes by itself from login
     Setup {
-        /// Don't ask, just do it (only the person: an AI tool is refused even with this)
+        /// Skip the terminal question. Device verification is still required.
         #[arg(long)]
         yes: bool,
         /// Don't add this project to the background helper that saves it from login
@@ -675,6 +675,7 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
     }
     store.save(&Why { actor: actor(), ..Default::default() })?; // anything unsaved goes first
     if remove {
+        asqu::platform::verify_decision(root, "Remove Asqu’s recording settings for this project?")?;
         let mut any = false;
         match asqu::setup::remove(root) {
             Ok(done) => {
@@ -791,6 +792,11 @@ fn setup_command(store: &mut Store, yes: bool, remove: bool, ai: Vec<String>, no
         println!("Nothing changed.");
         return Ok(());
     }
+    asqu::platform::verify_decision(root, if background {
+        "Set up recording for this project and start Asqu’s login helper?"
+    } else {
+        "Set up recording for this project?"
+    })?;
     match asqu::setup::apply(root) {
         Ok(skipped) => {
             for file in skipped {
@@ -966,6 +972,15 @@ fn print_clashes(questions: &[asqu::tries::Clash]) {
     }
 }
 
+fn keep_needs_person(name: &str, advice: String) -> ! {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        println!("Choose Keep beside “{name}” in the Asqu view (`asqu open`) to decide yourself.");
+    }
+    // Many AI tools use a terminal too. They need the same review instructions.
+    println!("For AI tools: {advice}");
+    std::process::exit(1);
+}
+
 fn try_command(store: &mut Store, cmd: TryCmd) -> Result<()> {
     use asqu::tries::{KeepOptions, KeepOutcome};
     match cmd {
@@ -1108,23 +1123,28 @@ fn try_command(store: &mut Store, cmd: TryCmd) -> Result<()> {
             // Approvals only count for exactly what the person was shown: ask about the
             // result as it is now, then keep that result (if it changed meanwhile, ask again).
             // Skipping the project's check is the person's call, never an AI's or a script's.
+            let mut skip_check = false;
             if no_check {
                 let cfg = asqu::config::load(store.root())?;
                 if let Some(cmd) = cfg.check_command(cfg.clean) {
                     println!("This project's check is `{}`.", printable(&cmd));
-                    if !asqu::platform::person_confirms("Keep without running it?")? {
+                    if !asqu::platform::person_confirms(&format!("Keep “{name}” without running “{cmd}”?"))? {
                         println!("Not confirmed. Nothing was kept.");
                         std::process::exit(1);
                     }
+                    if asqu::config::load(store.root())?.check_command(cfg.clean).as_deref() != Some(&cmd) {
+                        anyhow::bail!("The check changed during verification. Nothing was kept.");
+                    }
+                    skip_check = true;
                 }
             }
-            let mut opts = KeepOptions { skip_check: no_check, prefer_try, take: chosen.clone(), ..Default::default() };
+            let mut opts = KeepOptions { skip_check, prefer_try, take: chosen.clone(), ..Default::default() };
             let outcome = loop {
                 let outcome = store.keep_try(&name, opts.clone(), &actor())?;
                 match &outcome {
                     KeepOutcome::NeedsApproval { risk, fingerprint, .. } if yes && !opts.approve => {
                         println!("Keeping Try \"{name}\" is high risk: {}.", risk.reasons.join("; "));
-                        if !asqu::platform::person_confirms("Keep it anyway?")? {
+                        if !asqu::platform::person_confirms(&format!("Keep the high-risk changes in “{name}” (review {})?", &fingerprint[..8]))? {
                             println!("Not approved. Nothing was kept.");
                             std::process::exit(1);
                         }
@@ -1196,16 +1216,18 @@ fn try_command(store: &mut Store, cmd: TryCmd) -> Result<()> {
                     }
                     std::process::exit(1);
                 }
-                KeepOutcome::NeedsApproval { risk, .. } => {
-                    println!("This change is high risk: {}.", risk.reasons.join("; "));
-                    println!("If that's OK, keep it with: `asqu try keep {name} --yes`.");
-                    std::process::exit(1);
+                KeepOutcome::NeedsApproval { risk, fingerprint, pending_check, .. } => {
+                    println!("“{name}” is still separate. This change is high risk: {}.", risk.reasons.join("; "));
+                    if let Some(command) = &pending_check {
+                        println!("The check also needs permission: {}", printable(command));
+                    }
+                    keep_needs_person(&name, asqu::tools::risk_advice(&name, &fingerprint, pending_check.as_deref()));
                 }
-                KeepOutcome::CheckNeedsTrust { command, .. } => {
-                    println!("This project wants to run this command as its check before keeping:\n  {}", printable(&command));
-                    println!("Only allow it if you trust this project. To allow it (asked once): `asqu try keep {name} --trust-check`");
-                    println!("Or keep without running it: `asqu try keep {name} --no-check`");
-                    std::process::exit(1);
+                KeepOutcome::CheckNeedsTrust { command, fingerprint } => {
+                    println!("“{name}” is still separate. Asqu needs your permission to run the project's check on this computer.");
+                    println!("If it passes, Asqu will add the changes to your main project.");
+                    println!("Check command: {}", printable(&command));
+                    keep_needs_person(&name, asqu::tools::check_advice(&name, &fingerprint));
                 }
                 KeepOutcome::CheckFailed { check } => {
                     println!("The check failed (`{}`), so nothing was kept. Last output:", printable(&check.command));
@@ -1232,7 +1254,7 @@ fn try_command(store: &mut Store, cmd: TryCmd) -> Result<()> {
             let dir = if store.try_is_set_aside(&name)? {
                 println!("Try \"{}\" came from a backup. Tries aren't covered by the signed history,", printable(&name));
                 println!("so Asqu can't tell whether it was changed. Look at it before keeping it.");
-                if !asqu::platform::person_confirms("Did you make this Try, and do you want it back?")? {
+                if !asqu::platform::person_confirms(&format!("Did you make “{name}”, and do you want it back?"))? {
                     println!("Not brought back.");
                     return Ok(());
                 }
@@ -1350,7 +1372,7 @@ fn release_command(store: &mut Store, version: &str, dry_run: bool) -> Result<()
     }
     // Releasing reaches other people, so only the person can start it. Their yes also
     // allows this project's release command (a project can't vouch for itself).
-    if !asqu::platform::person_confirms(&format!("Release {version} now?"))? {
+    if !asqu::platform::person_confirms(&format!("Release {version} now by running “{run}”?"))? {
         println!("Not released.");
         std::process::exit(1);
     }
@@ -1501,7 +1523,7 @@ fn confirm_check_command(cmd: &str) -> Result<bool> {
         return Ok(false);
     }
     println!("This project wants to run this command as its check:\n  {cmd}");
-    asqu::platform::person_confirms("Only allow it if you trust this project. Allow it?")
+    asqu::platform::person_confirms(&format!("Run “{cmd}” and remember this permission for future checks in this project?"))
 }
 
 /// A file name as it can be safely pasted after --take: plain names as they are, others
@@ -1993,7 +2015,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Link { place: Some(place), endpoint, region, all, .. } => {
-            let place = asqu::backup::Place::parse(&place, endpoint.as_deref(), region.as_deref())?;
+            let place = asqu::backup::Place::for_approval(&place, endpoint.as_deref(), region.as_deref())?;
             if all {
                 // Asking can only be skipped if nothing would change: the place is already
                 // used for all projects *and* this project isn't taken out of it.
@@ -2002,22 +2024,26 @@ fn main() -> Result<()> {
                 if !nothing_changes
                     && !asqu::platform::person_confirms(&format!(
                         "Back up ALL your Asqu projects to {} from now on?",
-                        place.label()
+                        place.approval_label()
                     ))?
                 {
                     println!("Not linked.");
                     return Ok(());
                 }
+                place.prepare_approved_folder()?;
                 asqu::backup::link_everywhere(&place)?;
                 println!("All your Asqu projects now back up to {} automatically.", place.label());
             } else if !asqu::backup::places(store.root()).contains(&place)
                 && !asqu::platform::person_confirms(&format!(
                     "Copy this project's whole history to {} from now on?",
-                    place.label()
+                    place.approval_label()
                 ))?
             {
                 println!("Not linked.");
                 return Ok(());
+            }
+            if !all {
+                place.prepare_approved_folder()?;
             }
             if store.head_seq()?.is_none() {
                 store.save(&Why { request: "Starting point".into(), actor: actor(), ..Default::default() })?;
@@ -2044,7 +2070,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Unlink { place, endpoint, region, all } => {
-            let place = match asqu::backup::Place::parse(&place, endpoint.as_deref(), region.as_deref()) {
+            let place = match asqu::backup::Place::for_approval(&place, endpoint.as_deref(), region.as_deref()) {
                 Ok(p) => p,
                 Err(_) => asqu::backup::places(store.root())
                     .into_iter()
@@ -2052,9 +2078,9 @@ fn main() -> Result<()> {
                     .with_context(|| format!("this project isn't backed up to {place}"))?,
             };
             let question = if all {
-                format!("Stop backing up ALL projects to {}?", place.label())
+                format!("Stop backing up ALL projects to {}?", place.approval_label())
             } else {
-                format!("Stop backing up this project to {}?", place.label())
+                format!("Stop backing up this project to {}?", place.approval_label())
             };
             if !asqu::platform::person_confirms(&question)? {
                 println!("Still backing up there.");
@@ -2555,4 +2581,14 @@ fn main() -> Result<()> {
     // Anything this command changed (Tries, milestones…) is backed up in the background.
     asqu::backup::nudge(&project_root);
     Ok(())
+}
+
+#[cfg(test)]
+mod verification_tests {
+    #[test]
+    fn setup_does_not_treat_a_terminal_or_yes_as_device_verification() {
+        let project = tempfile::tempdir().unwrap();
+        asqu::platform::set_test_device(|_| anyhow::bail!("device refused"));
+        assert!(asqu::platform::verify_decision(project.path(), "Set up recording?").unwrap_err().to_string().contains("device refused"));
+    }
 }

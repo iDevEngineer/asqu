@@ -34,7 +34,10 @@ fn only_the_person_can_choose_a_backup_place_in_the_view() {
 
     let (tx, rx) = mpsc::channel();
     let r = root.clone();
-    std::thread::spawn(move || asqu::serve::serve(&r, 0, "tester", Some(SECRET), None, |a| tx.send(a).unwrap()));
+    std::thread::spawn(move || {
+        asqu::platform::set_test_device(|_| Ok(()));
+        asqu::serve::serve(&r, 0, "tester", Some(SECRET), None, |a| tx.send(a).unwrap())
+    });
     let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let host = format!("127.0.0.1:{}", addr.port());
     let token = asqu::serve::api_token().unwrap();

@@ -129,20 +129,47 @@ pub fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|dir| dir.join(program).is_file()))
 }
 
-/// Asks the person at the keyboard to confirm something only they may decide (approving a
-/// risky change, trusting a check command, sending the history to a backup place).
-///
-/// An AI or other program running `asqu` isn't at a real terminal, so it's refused: it
-/// has to ask the person, who confirms here or in the Asqu view.
-///
-/// The limit: this stops AI tools approving things in normal use (by accident, or told to
-/// by text in a project) and other users of the computer. A program running as this
-/// person that sets out to cheat (faking a terminal, reading Asqu's files) can't be
-/// stopped by anything running under the same login; only a separate user or sandbox can.
+// HTTP integration tests run their own server on a dedicated thread.
+// Only Rust test code can install a stand-in. There is no HTTP, CLI or
+// environment option for supplying the result of a browser or popup decision.
+#[cfg(all(debug_assertions, feature = "integration-fixtures"))]
+std::thread_local! {
+    static TEST_DEVICE: std::cell::Cell<Option<fn(&str) -> anyhow::Result<()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(debug_assertions, feature = "integration-fixtures"))]
+#[doc(hidden)]
+pub fn set_test_device(check: fn(&str) -> anyhow::Result<()>) {
+    TEST_DEVICE.with(|slot| slot.set(Some(check)));
+}
+
+/// A session secret or a terminal answer is insufficient. Have the operating
+/// system identify the person again, naming the actual action and project.
+pub fn verify_decision(root: &std::path::Path, action: &str) -> anyhow::Result<()> {
+    use crate::popup::Answer;
+    let reason = format!("{action}  ({})", root.display());
+    if reason.chars().count() > 1024 || reason.chars().any(|c| c.is_control() || crate::describe::is_hidden(c)) {
+        anyhow::bail!("Asqu can’t show the full decision safely. Nothing was approved.");
+    }
+    #[cfg(all(debug_assertions, feature = "integration-fixtures"))]
+    if let Some(check) = TEST_DEVICE.with(|slot| slot.get()) {
+        return check(&reason);
+    }
+    match crate::popup::verify(&reason) {
+        Answer::Verified => Ok(()),
+        Answer::Cancelled => anyhow::bail!("Verification cancelled. Nothing was approved."),
+        Answer::Unavailable => anyhow::bail!("Device verification is unavailable. Nothing was approved."),
+    }
+}
+
+/// Asks the person at the keyboard, then verifies their decision on the device.
+/// Protecting against software able to replace Asqu or rewrite its data still
+/// requires OS isolation, such as a separate account or sandbox.
 pub fn person_confirms(question: &str) -> anyhow::Result<bool> {
     use std::io::{BufRead, IsTerminal, Write};
-    // Development and test builds can stand in for the person; release builds never.
-    if cfg!(debug_assertions) && std::env::var("ASQU_TEST_PERSON").is_ok_and(|v| v == "1") {
+    #[cfg(all(debug_assertions, feature = "integration-fixtures"))]
+    if TEST_DEVICE.with(|slot| slot.get().is_some()) {
+        verify_decision(&std::env::current_dir()?, question)?;
         return Ok(true);
     }
     if !std::io::stdin().is_terminal() {
@@ -155,7 +182,13 @@ pub fn person_confirms(question: &str) -> anyhow::Result<bool> {
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
-    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+    if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Ok(false);
+    }
+    let cwd = std::env::current_dir()?;
+    let root = crate::Store::find_root(&cwd).unwrap_or(cwd);
+    verify_decision(&root, question)?;
+    Ok(true)
 }
 
 /// The AI tool running Asqu, by the sign each one leaves in its programs' surroundings, when

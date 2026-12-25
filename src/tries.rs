@@ -8,6 +8,7 @@
 use crate::config;
 use crate::describe;
 use crate::hash::{self, Hash};
+use crate::popup::{self, Answer, Prompt, Stop};
 use crate::risk::{self, Level, Risk};
 use crate::store::{Changes, FileRef, Manifest, Store, Why, DIR};
 use anyhow::{bail, Context, Result};
@@ -64,7 +65,7 @@ pub enum KeepOutcome {
     /// High risk: a person has to approve (`approve: true`). `fingerprint` identifies the
     /// exact result they're shown; pass it back as `expect` so the approval only counts
     /// for that result.
-    NeedsApproval { risk: Risk, changes: Changes, fingerprint: String },
+    NeedsApproval { risk: Risk, changes: Changes, fingerprint: String, pending_check: Option<String> },
     /// The Check failed; nothing was combined.
     CheckFailed { check: CheckResult },
     /// The project asks to run a check command the person hasn't allowed yet.
@@ -134,6 +135,16 @@ pub struct KeepOptions {
     pub take: BTreeMap<String, Side>,
     /// The person allows the project's check command to run (remembered for next time).
     pub trust_check: bool,
+}
+
+// A native approval is borrowed by one recheck, never serialized as a flag
+// an AI tool could set or a token it could read back and replay.
+enum KeepRoute<'a> {
+    Usual,
+    View,
+    VerifiedView(&'a str),
+    Ask(&'a str, &'a dyn Fn(&Prompt) -> Answer),
+    Recheck(&'a Prompt),
 }
 
 /// A Try's row as stored: starting entry, status, request, files, folder, starting point.
@@ -1119,6 +1130,18 @@ impl Store {
     /// changed in the main project meanwhile, applies the risk rule, runs the Check,
     /// then applies it and records a Timeline entry.
     pub fn keep_try(&mut self, name: &str, opts: KeepOptions, actor: &str) -> Result<KeepOutcome> {
+        self.keep_via(name, opts, actor, KeepRoute::Usual)
+    }
+
+    pub(crate) fn keep_from_view(&mut self, name: &str, opts: KeepOptions, actor: &str) -> Result<KeepOutcome> {
+        self.keep_via(name, opts, actor, KeepRoute::View)
+    }
+
+    pub(crate) fn ask_to_keep(&mut self, name: &str, opts: KeepOptions, actor: &str, fingerprint: &str) -> Result<KeepOutcome> {
+        self.keep_via(name, opts, actor, KeepRoute::Ask(fingerprint, &popup::show))
+    }
+
+    fn keep_via(&mut self, name: &str, opts: KeepOptions, actor: &str, route: KeepRoute<'_>) -> Result<KeepOutcome> {
         self.refuse_if_busy(name)?;
         let who = Why { actor: actor.into(), ..Default::default() };
         // More work in a worktree that was kept or tossed before opens its Try again.
@@ -1168,11 +1191,61 @@ impl Store {
         let fingerprint = crate::hash::hex(&crate::hash::of(&seen));
         let mut opts = opts;
         if opts.expect.as_ref().is_some_and(|e| *e != fingerprint) {
+            opts.skip_check = false;
             opts.approve = false;
             opts.trust_check = false;
         }
         let lines = self.line_totals_with_added(&ours, &merged, &changes)?;
         let risk = crate::decide::review_risk(risk::assess(&changes, lines, &cfg), &changes, &row.request);
+        // Before *any* side effect of keeping (even closing an empty Try),
+        // require the exact pending decision, then rebuild it after the person
+        // returns. Never fall through to a newly low-risk or already trusted Keep.
+        let allowed_once = match route {
+            KeepRoute::Usual => false,
+            KeepRoute::View => {
+                let mut actions = Vec::new();
+                opts.approve &= risk.level == Level::High;
+                opts.trust_check &= !opts.skip_check && check_cmd.as_deref()
+                    .is_some_and(|cmd| !crate::trust::check_is_trusted(self.root(), cmd));
+                if opts.approve {
+                    actions.push(format!("Keep the high-risk changes in “{name}”"));
+                }
+                if let Some(cmd) = check_cmd.as_deref() {
+                    if opts.skip_check {
+                        actions.push(format!("Keep “{name}” without running “{cmd}”"));
+                    } else if opts.trust_check {
+                        actions.push(format!("Run “{cmd}” for “{name}” and allow this command in future"));
+                    }
+                }
+                if !actions.is_empty() {
+                    crate::platform::verify_decision(self.root(), &format!("{} (review {})?", actions.join(". "), &fingerprint[..8]))?;
+                    return self.keep_via(name, opts, actor, KeepRoute::VerifiedView(&fingerprint));
+                }
+                false
+            }
+            KeepRoute::VerifiedView(shown) => {
+                if shown != fingerprint {
+                    bail!("The project changed during verification. Please review the changes again.");
+                }
+                false
+            }
+            KeepRoute::Ask(expected, show) => {
+                if fingerprint != expected || opts.skip_check || opts.trust_check || opts.approve {
+                    bail!(Stop::Changed);
+                }
+                let prompt = Prompt::new(self, name, &fingerprint, &changes, &risk, check_cmd.as_deref())?;
+                prompt.confirm(show)?;
+                return self.keep_via(name, opts, actor, KeepRoute::Recheck(&prompt));
+            }
+            KeepRoute::Recheck(shown) => {
+                if !shown.matches(&fingerprint)
+                    || &Prompt::new(self, name, &fingerprint, &changes, &risk, check_cmd.as_deref())? != shown
+                {
+                    bail!(Stop::Changed);
+                }
+                true
+            }
+        };
         if changes.is_empty() {
             if Store::diff(&base, &theirs).is_empty() {
                 self.mark_kept(name, None, &theirs)?; // it never changed anything
@@ -1187,8 +1260,13 @@ impl Store {
             }
             return Ok(KeepOutcome::Kept { seq: None, risk, changes, check: None, receipt: None });
         }
-        if risk.level == Level::High && !opts.approve {
-            return Ok(KeepOutcome::NeedsApproval { risk, changes, fingerprint });
+        if risk.level == Level::High && !opts.approve && !allowed_once {
+            // The person's second decision can be reviewed at the same time, but
+            // permission to keep the changes never grants permission to run a check.
+            let pending_check = check_cmd.filter(|cmd| {
+                !opts.skip_check && !cmd.chars().any(describe::is_hidden) && !crate::trust::check_is_trusted(self.root(), cmd)
+            });
+            return Ok(KeepOutcome::NeedsApproval { risk, changes, fingerprint, pending_check });
         }
 
         let mut check = None;
@@ -1199,7 +1277,7 @@ impl Store {
         let mut wrote_combined = false;
         let mut _busy: Option<fs::File> = None; // held while the folder holds the combined result
         if let (Some(cmd), false) = (&check_cmd, opts.skip_check) {
-            if !crate::trust::check_is_trusted(self.root(), cmd) {
+            if !allowed_once && !crate::trust::check_is_trusted(self.root(), cmd) {
                 if cmd.chars().any(describe::is_hidden) {
                     // It could be made to read as something else: never offered, never run.
                     bail!(
@@ -1580,3 +1658,7 @@ pub(crate) fn run_check(cmd: &str, dir: &Path) -> Result<CheckResult> {
     let tail = lines[lines.len().saturating_sub(20)..].join("\n");
     Ok(CheckResult { command: cmd.to_string(), passed: out.status.success(), output: tail })
 }
+
+#[cfg(test)]
+#[path = "popup/tests.rs"]
+mod popup_tests;

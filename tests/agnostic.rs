@@ -15,7 +15,7 @@ fn own_folder() -> &'static Path {
 }
 
 fn asqu(dir: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let out = Command::new(if args.first() == Some(&"setup") { env!("CARGO_BIN_EXE_asqu-test-person") } else { env!("CARGO_BIN_EXE_asqu") })
         .args(args)
         .current_dir(dir)
         // One per project folder, so tests running at once don't share the helper's list.

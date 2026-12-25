@@ -19,6 +19,18 @@ If you build with an AI tool, you only type one Asqu command yourself: `asqu set
 
 Your AI runs Asqu for you. Asqu keeps the history, so nothing is ever lost, and anything that needs a real decision, like approving a risky change, is always left to you.
 
+When a Try needs your approval, your AI reviews it first. Asqu opens a window on your computer with the AI’s recommendation, its reasons and what will happen. If the changes and the project’s check both need permission, you’ll see both recommendations together. You don’t need a browser or terminal open.
+
+- **Run check and keep** runs the project’s code on your computer once. Asqu adds the changes only if the check passes. Only allow this for a project you trust.
+- **Keep changes** adds the reviewed changes when there’s no check.
+- **Leave separate** keeps the work available for later.
+
+To approve, confirm on your device with Touch ID or your Mac password, Windows Hello, or a fingerprint on Linux (requires Zenity and fprintd). If verification is unavailable or you dismiss the window, the work stays separate. The popup can’t give permission for future checks. If the work changes, Asqu needs a new review.
+
+The same device verification is required for approvals in the browser and terminal, including setup, sharing, backups and release. In those interfaces, explicitly trusting a check still gives permission to run that command in the same project later, even when its code changes. On a computer without supported verification, Asqu cannot accept new approvals.
+
+Keep AI tools sandboxed if they can run arbitrary programs. Device verification protects Asqu’s approval routes. A program with unrestricted access to your account could also replace Asqu or change the project or its trust settings directly.
+
 ## Install
 
 macOS and Linux:

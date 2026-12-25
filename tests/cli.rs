@@ -106,6 +106,7 @@ fn an_ai_cant_approve_or_link_backups_from_the_command_line() {
             .args(args)
             .current_dir(dir.path())
             .env("ASQU_HOME", home.path())
+            .env("ASQU_TEST_PERSON", "1") // even the old test shortcut must be ignored
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
@@ -116,6 +117,9 @@ fn an_ai_cant_approve_or_link_backups_from_the_command_line() {
     // A high-risk Try (it removes a file): approving it needs the person.
     assert!(run(&["try", "start", "risky"]).0);
     std::fs::remove_file(dir.path().join(".asqu/tries/risky/old.txt")).unwrap();
+    let (ok, out) = run(&["try", "keep", "risky"]);
+    assert!(!ok && out.contains("removes") && out.contains("asqu_try_ask") && out.contains("recommend"), "{out}");
+    assert!(!out.contains("--yes"), "{out}");
     let (ok, out) = run(&["try", "keep", "risky", "--yes"]);
     assert!(!ok && out.contains("only the person can do this"), "{out}");
     assert!(dir.path().join("old.txt").exists(), "nothing kept");
@@ -132,6 +136,8 @@ fn an_ai_cant_approve_or_link_backups_from_the_command_line() {
     let (ok, out) = run(&["link", "--all", place.to_str().unwrap()]);
     assert!(!ok && out.contains("only the person can do this"), "{out}");
 
+    assert!(!place.exists(), "even creating the destination waits for verification");
+
     // A project the person took out of a shared place can't be put back by an AI either.
     std::fs::create_dir_all(&place).unwrap();
     std::fs::write(
@@ -147,6 +153,65 @@ fn an_ai_cant_approve_or_link_backups_from_the_command_line() {
     assert!(!ok && out.contains("only the person can do this"), "{out}");
     assert!(run(&["link"]).1.contains("isn't backed up anywhere"));
     assert!(!place.join("app").exists() && std::fs::read_dir(&place).map(|mut d| d.next().is_none()).unwrap_or(true));
+}
+
+#[test]
+fn a_blocked_keep_guides_the_ai_without_giving_it_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_asqu"))
+            .args(args)
+            .current_dir(root)
+            .env("ASQU_HOME", home.path())
+            .env("ASQU_AUTO_UPDATE", "0")
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    // The name of the check alone can't tell the AI what this Try would run.
+    fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo original"}}"#).unwrap();
+    assert!(run(&["try", "start", "redesign"]).0);
+    let changed = r#"{"scripts":{"test":"echo changed"}}"#;
+    fs::write(root.join(".asqu/tries/redesign/package.json"), changed).unwrap();
+    let (ok, out) = run(&["try", "keep", "redesign"]);
+    assert!(!ok && out.contains("npm test --silent"), "{out}");
+    let (ok, json) = run(&["call", "asqu_try_keep", r#"{"name":"redesign","trust_check":true,"skip_check":true}"#]);
+    assert!(ok, "{json}");
+    let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(result["reason"], "check_needs_trust");
+    assert_eq!(result["command"], "npm test --silent");
+    assert!(result["fingerprint"].is_string());
+    for message in [out.as_str(), result["next"].as_str().unwrap()] {
+        for word in ["redesign", "scripts", "without running", "recommend", "for this run only", "asqu_try_ask", "popup", "Only the person", "Wait"] {
+            assert!(message.contains(word), "missing {word} in {message}");
+        }
+        assert!(message.contains(result["fingerprint"].as_str().unwrap()));
+        assert!(message.find("asqu_try_recommend").unwrap() < message.find("asqu_try_ask").unwrap());
+        assert!(!message.contains("--trust-check") && !message.contains("--no-check"), "{message}");
+    }
+    let advice = serde_json::json!({
+        "name":"redesign", "fingerprint":result["fingerprint"], "question":"check",
+        "choice":"leave_separate", "why":"The change replaces the tests. I can’t verify what the new check does."
+    });
+    let (ok, json) = run(&["call", "asqu_try_recommend", &advice.to_string()]);
+    assert!(ok, "{json}");
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(saved["recorded"] == true && saved["kept"] == false);
+    assert!(saved["next"].as_str().unwrap().contains("asqu_try_ask"));
+    let mut request = serde_json::json!({"name":"redesign","fingerprint":result["fingerprint"]});
+    for key in ["approve", "trust_check", "skip_check", "confirmed", "answer", "dialog", "verified"] {
+        let mut forged = request.clone();
+        forged[key] = true.into();
+        let (ok, response) = run(&["call", "asqu_try_ask", &forged.to_string()]);
+        assert!(!ok && response.contains("only the person"), "{response}");
+    }
+    request["fingerprint"] = "a".repeat(64).into();
+    let (ok, response) = run(&["call", "asqu_try_ask", &request.to_string()]);
+    assert!(ok && response.contains("review_changed"), "{response}");
+    assert!(!home.path().join("trusted_checks").exists());
+    assert!(fs::read_to_string(root.join("package.json")).unwrap().contains("original"));
 }
 
 #[test]
@@ -274,7 +339,12 @@ fn a_home_folder_kept_in_git_is_still_a_project() {
 
 /// Runs `asqu` with no terminal, a given home folder and a given own-settings folder.
 fn asqu_as(dir: &Path, home: &Path, settings: &Path, person: bool, args: &[&str]) -> (bool, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_asqu"));
+    let bin = if person || args.first() == Some(&"setup") {
+        env!("CARGO_BIN_EXE_asqu-test-person")
+    } else {
+        env!("CARGO_BIN_EXE_asqu")
+    };
+    let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(dir)
         .env("HOME", home)
@@ -284,11 +354,6 @@ fn asqu_as(dir: &Path, home: &Path, settings: &Path, person: bool, args: &[&str]
         .env("ASQU_AUTO_BACKUP", "0")
         .env("ASQU_TEST_NOT_AI", "1")
         .stdin(std::process::Stdio::null());
-    if person {
-        cmd.env("ASQU_TEST_PERSON", "1");
-    } else {
-        cmd.env_remove("ASQU_TEST_PERSON");
-    }
     let out = cmd.output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
 }
@@ -451,10 +516,11 @@ fn only_the_person_keeps_a_try_without_its_check() {
     assert!(!ok && out.contains("only the person"), "{out}");
     assert_eq!(fs::read_to_string(root.join("app.js")).unwrap(), "v1");
 
-    let by_person = Command::new(env!("CARGO_BIN_EXE_asqu"))
+    let home = tempfile::tempdir().unwrap();
+    let by_person = Command::new(env!("CARGO_BIN_EXE_asqu-test-person"))
+        .env("ASQU_HOME", home.path())
         .args(["try", "keep", "quick", "--no-check"])
         .current_dir(root)
-        .env("ASQU_TEST_PERSON", "1")
         .output()
         .unwrap();
     assert!(by_person.status.success(), "{}", String::from_utf8_lossy(&by_person.stderr));

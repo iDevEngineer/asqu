@@ -23,6 +23,8 @@
 //!
 //! Any route takes `?project=<id>` to act on another known project (person only).
 //!
+//! Changes to backup or sharing settings and approval of Keeps or checks
+//! also require a fresh device check. The browser secret alone cannot approve.
 //! Person-only approvals need the header `X-Asqu-Person: <secret>`. The secret is made
 //! fresh by `asqu open` and handed only to the person's browser: `asqu open` opens a
 //! one-time address (`/open/<code>`), and the first visit hands the page its secret and
@@ -183,7 +185,10 @@ fn link_from_view(root: &Path, args: &Value) -> Result<Value> {
     if spec.is_empty() {
         anyhow::bail!("choose a place first");
     }
-    let place = crate::backup::Place::parse(spec, args["endpoint"].as_str().filter(|e| !e.is_empty()), None)?;
+    let place = crate::backup::Place::for_approval(spec, args["endpoint"].as_str().filter(|e| !e.is_empty()), None)?;
+    let scope = if args["all"].as_bool() == Some(true) { "all projects" } else { "this project" };
+    crate::platform::verify_decision(root, &format!("Back up {scope} to {} from now on?", place.approval_label()))?;
+    place.prepare_approved_folder()?;
     let mut store = crate::Store::open_at(root)?;
     if store.head_seq()?.is_none() {
         store.save(&crate::Why { request: "Starting point".into(), ..Default::default() })?;
@@ -406,7 +411,8 @@ fn route(root: &Path, actor: &str, person_secret: Option<&str>, token: &str, req
                 Err(e) => (400, json!({ "error": format!("{e:#}") })),
             }
         }
-        (Method::Post, "/ui/hub/unlink") => match crate::hub::unlink(root) {
+        (Method::Post, "/ui/hub/unlink") => match crate::platform::verify_decision(root, "Stop sharing this project on AsquHub?")
+            .and_then(|()| crate::hub::unlink(root)) {
             Ok(true) => (200, json!({ "unlinked": true })),
             Ok(false) => (400, json!({ "error": "this project isn't shared with a Hub" })),
             Err(e) => (400, json!({ "error": format!("{e:#}") })),
@@ -418,7 +424,8 @@ fn route(root: &Path, actor: &str, person_secret: Option<&str>, token: &str, req
             };
             let label = args["place"].as_str().unwrap_or("");
             match crate::backup::places(root).into_iter().find(|p| p.label() == label) {
-                Some(place) => match crate::backup::unlink(root, &place) {
+                Some(place) => match crate::platform::verify_decision(root, &format!("Stop backing up this project to {}?", place.approval_label()))
+                    .and_then(|()| crate::backup::unlink(root, &place)) {
                     Ok(_) => (200, json!({ "unlinked": label })),
                     Err(e) => (400, json!({ "error": format!("{e:#}") })),
                 },

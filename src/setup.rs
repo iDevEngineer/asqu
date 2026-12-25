@@ -155,6 +155,9 @@ labels the main project's changes only: in a Git worktree, use `asqu intent`).
   `asqu note \"<what you did>\"` when finishing.
 - If the Recording block says something is off, tell the person: only they can run
   `asqu setup` (it starts a helper at login), so never run it yourself.
+- If Keep needs a decision, review the changes and any check first. Follow Asqu's
+  instructions to give your recommendation with `asqu_try_recommend`, then call
+  `asqu_try_ask` once. Let the person use the popup. Never click or answer it for them.
 - Never pass `--yes` or `--trust-check` yourself. Those are the person's decisions.
 <!-- asqu:end -->
 ";

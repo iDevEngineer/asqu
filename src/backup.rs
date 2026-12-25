@@ -68,6 +68,49 @@ impl Place {
         Ok(Place::Folder(path.canonicalize()?))
     }
 
+    /// Resolve the destination for the device prompt without creating a folder
+    /// just because a program asked for one.
+    pub fn for_approval(spec: &str, endpoint: Option<&str>, region: Option<&str>) -> Result<Place> {
+        if spec.starts_with("s3://") {
+            return Self::parse(spec, endpoint, region);
+        }
+        let path = std::path::absolute(spec)?;
+        for existing in path.ancestors() {
+            match existing.canonicalize() {
+                Ok(base) => {
+                    let rest = path.strip_prefix(existing)?;
+                    if !base.is_dir() || rest.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                        bail!("can't use the folder {}", path.display());
+                    }
+                    return Ok(Self::Folder(if rest.as_os_str().is_empty() { base } else { base.join(rest) }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("can't find a folder for this backup")
+    }
+
+    pub fn prepare_approved_folder(&self) -> Result<()> {
+        if let Self::Folder(path) = self {
+            fs::create_dir_all(path)?;
+            if &path.canonicalize()? != path {
+                bail!("the backup destination changed during verification. Choose the folder again");
+            }
+        }
+        Ok(())
+    }
+
+    /// Include the storage service a cloud backup would actually be sent to.
+    pub fn approval_label(&self) -> String {
+        if let Self::Cloud { endpoint, .. } = self {
+            if let Ok(url) = url::Url::parse(endpoint) {
+                return format!("{} at {}", self.label(), url.origin().ascii_serialization());
+            }
+        }
+        self.label()
+    }
+
     /// How the place is shown to the person.
     pub fn label(&self) -> String {
         match self {

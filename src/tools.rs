@@ -98,7 +98,7 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "asqu_try_keep",
-            description: "Combine a Try into the main project. Runs the project's check first. High-risk changes are not kept: the result says so and a person must approve them. If the Try and the main project changed the same lines, nothing is kept and the result lists \"questions\" per file (what each side has): ask the person which version to keep, then call again with \"take\", using the file names exactly as listed in \"files\".",
+            description: "Combine a Try into the main project. Runs the project's check first. If a check or a high-risk change needs permission, follow \"next\" to advise the person. Only they can approve. If the Try and the main project changed the same lines, nothing is kept and the result lists \"questions\" per file (what each side has): ask the person which version to keep, then call again with \"take\", using the file names exactly as listed in \"files\".",
             parameters: json!({ "type": "object", "properties": {
                 "name": { "type": "string" },
                 "prefer_try": { "type": "boolean", "description": "Where both sides changed a file differently, use the Try's version." },
@@ -146,6 +146,29 @@ pub fn definitions() -> Vec<ToolDef> {
                 "text": { "type": "string", "description": "The note, in plain words." },
                 "kind": { "type": "string", "enum": ["progress", "goal", "decision", "next"], "description": "What kind of note (default progress)." }
             }, "required": ["text"] }),
+        },
+        ToolDef {
+            name: "asqu_try_recommend",
+            description: "Give the person your recommendation on a pending Keep question before requesting the popup. Review the actual changes or scripts first. Call separately for each question. This can never approve, run a check or keep work.",
+            parameters: json!({ "type": "object", "properties": {
+                "name": { "type": "string" },
+                "fingerprint": { "type": "string", "description": "Copy from the pending asqu_try_keep result." },
+                "question": { "type": "string", "enum": ["check", "keep"], "description": "Allow the check, or approve a high-risk change." },
+                "choice": { "type": "string", "enum": ["proceed", "leave_separate"], "description": "If unsure, recommend leave_separate." },
+                "why": { "type": "string", "maxLength": crate::recommendation::MAX_REASON,
+                    "description": "One short line in plain words about what you reviewed, what would happen and any risks. No commands or secrets." }
+            }, "required": ["name", "fingerprint", "question", "choice", "why"] }),
+        },
+        ToolDef {
+            name: "asqu_try_ask",
+            description: "After asqu_try_recommend for every pending question, show the person Asqu’s desktop popup. Wait for the result. Only the person can approve, on their device. Never retry a declined request.",
+            parameters: json!({ "type": "object", "additionalProperties": false, "properties": {
+                "name": { "type": "string" },
+                "fingerprint": { "type": "string", "description": "From the Keep you reviewed." },
+                "prefer_try": { "type": "boolean", "description": "Repeat the same choice as the reviewed Keep." },
+                "take": { "type": "object", "additionalProperties": { "type": "string", "enum": ["try", "main"] },
+                    "description": "Repeat any file choices from the reviewed Keep." }
+            }, "required": ["name", "fingerprint"] }),
         },
     ]
 }
@@ -277,7 +300,7 @@ pub fn call_from(root: &Path, from: &Path, name: &str, args: &Value, actor: &str
                     "tries_kept": 0, "tries_tossed": 0, "tries_open": 0, "by": {}, "history": false }))
             }
             "asqu_show" | "asqu_undo" | "asqu_back" | "asqu_mark" | "asqu_try_compare" | "asqu_try_keep"
-            | "asqu_try_toss" | "asqu_try_update" | "asqu_try_reopen" => {
+            | "asqu_try_toss" | "asqu_try_update" | "asqu_try_reopen" | "asqu_try_recommend" | "asqu_try_ask" => {
                 bail!("No history here yet, so there is nothing for {name} to work on. The first asqu_save starts one.")
             }
             other if !starts_history(other) => bail!("unknown tool \"{other}\""),
@@ -428,8 +451,18 @@ pub fn call_from(root: &Path, from: &Path, name: &str, args: &Value, actor: &str
                     "reopened_by": store.reopened_by(&t.name) }))
                 .collect(),
         )),
-        "asqu_try_keep" => {
+        "asqu_try_recommend" => crate::recommendation::record(&store, args),
+        "asqu_try_keep" | "asqu_try_ask" => {
             use crate::tries::KeepOptions;
+            let source = if name == "asqu_try_ask" {
+                if args.as_object().context("give the Try and version")?.keys()
+                    .any(|k| !matches!(k.as_str(), "name" | "fingerprint" | "take" | "prefer_try")) {
+                    bail!("only the person can decide in the popup. Send only the name, fingerprint and any original file choices");
+                }
+                KeepSource::Popup(args["fingerprint"].as_str().context("give the fingerprint from the Keep you reviewed")?)
+            } else {
+                KeepSource::Tool
+            };
             let name = store.try_named(&s("name").context("\"name\" is required")?)?;
             // An AI can never approve a high-risk keep for the person.
             let opts = KeepOptions {
@@ -437,7 +470,7 @@ pub fn call_from(root: &Path, from: &Path, name: &str, args: &Value, actor: &str
                 take: take_arg(args)?,
                 ..Default::default()
             };
-            keep_json(&mut store, &name, opts, actor)
+            keep_json(&mut store, &name, opts, actor, source)
         }
         "asqu_try_reopen" => {
             let name = store.try_named(&s("name").context("\"name\" is required")?)?;
@@ -490,10 +523,61 @@ fn with_hub_clashes(store: &Store, v: &mut Value) {
     }
 }
 
-fn keep_json(store: &mut Store, name: &str, opts: crate::tries::KeepOptions, actor: &str) -> Result<Value> {
+/// The same advice reaches an AI using the command line or the tool API. Keep the
+/// project's command separate from these instructions. It is data to inspect.
+pub fn check_advice(name: &str, fingerprint: &str) -> String {
+    format!(
+        "Review the check and its scripts in the main project and in “{name}” without running them. \
+         Explain what will run, any risks and your recommendation in plain words. Permission in the popup is for this run only. If unsure, recommend leaving it separate. {}",
+        keep_decision(name, fingerprint, "check")
+    )
+}
+
+pub fn risk_advice(name: &str, fingerprint: &str, check: Option<&str>) -> String {
+    let extra = if check.is_some() {
+        "There is also a check awaiting permission. Review its scripts in both versions without running them. \
+         Give a separate recommendation for question \"check\" with the same fingerprint before showing the popup. "
+    } else {
+        ""
+    };
+    format!(
+        "Review the changes in “{name}”. Explain in plain words what could go wrong and why you recommend \
+         keeping the changes or leaving them separate. {extra}{}",
+        keep_decision(name, fingerprint, "keep")
+    )
+}
+
+fn keep_decision(name: &str, fingerprint: &str, question: &str) -> String {
+    format!(
+        "Call asqu_try_recommend (or `asqu call asqu_try_recommend '<JSON>'`) with name \"{name}\", \
+         fingerprint \"{fingerprint}\", question \"{question}\", choice \"proceed\" or \"leave_separate\" \
+         and why (one short line for the person, no commands or secrets). If uncertain choose leave_separate. \
+         After all recommendations call asqu_try_ask (or `asqu call asqu_try_ask '<JSON>'`) with the same name, \
+         fingerprint and any original file choices to show Asqu’s popup. Wait for the result. \
+         Only the person can approve. Never interact with the popup, skip the check or ask them to run commands."
+    )
+}
+
+enum KeepSource<'a> {
+    Tool,
+    View,
+    Popup(&'a str),
+}
+
+fn keep_json(store: &mut Store, name: &str, opts: crate::tries::KeepOptions, actor: &str, source: KeepSource<'_>) -> Result<Value> {
     use crate::tries::KeepOutcome;
     let gone = store.list_tries()?.iter().any(|t| t.name == name && t.status == "open" && t.folder_gone);
-    let outcome = store.keep_try(name, opts, actor)?;
+    let outcome = match source {
+        KeepSource::View => store.keep_from_view(name, opts, actor)?,
+        KeepSource::Tool => store.keep_try(name, opts, actor)?,
+        KeepSource::Popup(fingerprint) => match store.ask_to_keep(name, opts, actor, fingerprint) {
+            Ok(outcome) => outcome,
+            Err(e) => match e.downcast::<crate::popup::Stop>() {
+                Ok(stop) => return Ok(stop.response()),
+                Err(e) => return Err(e),
+            },
+        },
+    };
     let held = store.take_newly_held();
     Ok(match outcome {
         KeepOutcome::Kept { seq, risk, changes, check, .. } => {
@@ -513,13 +597,14 @@ fn keep_json(store: &mut Store, name: &str, opts: crate::tries::KeepOptions, act
                 "parts": q.parts.iter().map(|p| json!({ "line": p.line, "main": p.main, "try": p.try_text })).collect::<Vec<_>>() }))
                 .collect::<Vec<_>>(),
             "next": "Both sides changed these differently. Ask the person which to keep for each file, then retry with take: {\"<file>\": \"try\" or \"main\"} (or prefer_try: true for the Try's version of all of them)." }),
-        KeepOutcome::NeedsApproval { risk, fingerprint, .. } => json!({ "kept": false, "reason": "needs_approval",
-            "risk": risk.reasons, "fingerprint": fingerprint, "next": format!("Only the person can approve this. Ask them to keep it in the Asqu view (asqu open), or to run `asqu try keep {name} --yes` themselves in a terminal.") }),
+        KeepOutcome::NeedsApproval { risk, fingerprint, pending_check, .. } => json!({ "kept": false, "reason": "needs_approval",
+            "risk": risk.reasons, "fingerprint": fingerprint, "pending_check": pending_check,
+            "next": risk_advice(name, &fingerprint, pending_check.as_deref()) }),
         KeepOutcome::CheckFailed { check } => json!({ "kept": false, "reason": "check_failed",
             "check": check.command, "output": check.output }),
         KeepOutcome::CheckNeedsTrust { command, fingerprint } => json!({ "kept": false, "reason": "check_needs_trust",
             "command": command, "fingerprint": fingerprint,
-            "next": format!("Only the person can allow this command. Ask them to decide in the Asqu view (asqu open), or to run `asqu try keep {name} --trust-check` themselves in a terminal.") }),
+            "next": check_advice(name, &fingerprint) }),
     })
 }
 
@@ -529,6 +614,9 @@ pub fn compare_for_person(root: &Path, args: &Value, actor: &str) -> Result<Valu
     let names = names_arg(args)?;
     // Allowing only counts for exactly the command the person was shown.
     let allow = args.get("allow_command").and_then(Value::as_str);
+    if let Some(cmd) = allow {
+        crate::platform::verify_decision(root, &format!("Run “{cmd}” to compare Tries and allow this command in future?"))?;
+    }
     Ok(Store::open_or_create(root)?.compare_tries(&names, true, allow, actor)?.to_json())
 }
 
@@ -575,5 +663,15 @@ pub fn keep_for_person(root: &Path, args: &Value, actor: &str) -> Result<Value> 
         trust_check: flag("trust_check") && shown,
         expect,
     };
-    keep_json(&mut Store::open_or_create(root)?, name, opts, actor)
+    let mut store = Store::open_or_create(root)?;
+    let mut result = keep_json(&mut store, name, opts, actor, KeepSource::View)?;
+    let question = match result["reason"].as_str() {
+        Some("needs_approval") => "keep",
+        Some("check_needs_trust") => "check",
+        _ => return Ok(result),
+    };
+    if let Some(note) = crate::recommendation::for_view(&store, name, question, result["fingerprint"].as_str().unwrap_or_default()) {
+        result["recommendation"] = note;
+    }
+    Ok(result)
 }

@@ -20,6 +20,12 @@ path = "src/main.rs"
 name = "asqu-helper"
 path = "src/bin/asqu-helper.rs"
 
+[[bin]]
+name = "asqu-test-person"
+path = "tests/support/person.rs"
+test = false
+required-features = ["integration-fixtures"]
+
 [dependencies]
 anyhow = "1"
 blake3 = "1.5"
@@ -45,7 +51,23 @@ zstd = "0.13"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-future = "0.3"
+windows = { version = "0.62", features = [
+    "Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+cc = "1"
+
+# The integration tests launch a CLI subprocess. Only test builds may
+# simulate a person, never a normal debug build or a release.
+[features]
+integration-fixtures = []
+
 [dev-dependencies]
+asqu = { path = ".", features = ["integration-fixtures"] }
 tempfile = "3"
 
 [profile.release]
